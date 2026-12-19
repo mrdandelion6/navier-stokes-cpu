@@ -1,0 +1,17 @@
+# tex
+.tex/
+.out/
+*.gz
+svg-inkscape/
+*.fuse*
+
+# cpp
+build/
+build-*/
+*.out
+*.exe
+
+# simulation output
+*.ppm
+*.vtk
+*.csv
