@@ -1,0 +1,105 @@
+\section{The Lattice Boltzmann Method}
+\label{sec:lbm}
+
+\begin{mypar}
+    Every method so far discretizes the Navier-Stokes equations themselves. The lattice Boltzmann method (LBM) takes a completely different route: it simulates a simplified gas of particles hopping on a lattice , and Navier-Stokes comes out on average. It needs no Poisson equation at all , and it is one of the most popular methods on GPUs. Code: \code{src/lbm2d.cpp} , tests: \code{tests/test\_lbm2d.cpp} , program: \code{apps/lbm.cpp}. Kr\"uger et al.\cite{kruger2017} is the standard textbook.
+\end{mypar}
+
+\subsection{Distribution Functions on a Lattice}
+
+\begin{mypar}
+    In kinetic theory , a gas is described by the distribution $f(\mathbf{x}, \boldsymbol{\xi}, t)$: how many particles are at position $\mathbf{x}$ moving with velocity $\boldsymbol{\xi}$. The LBM keeps only a handful of velocities. In the D2Q9 model (2 dimensions , 9 velocities) these are: rest , the four axis directions , and the four diagonals ,
+    \[
+        \mathbf{e}_0 = (0,0) , \quad \mathbf{e}_{1..4} = (\pm 1, 0), (0, \pm 1) , \quad \mathbf{e}_{5..8} = (\pm 1, \pm 1)
+    \]
+    in lattice units (one lattice spacing per time step). At every node we store nine numbers $f_q$ , $q = 0, \ldots, 8$. The fluid density and velocity are their moments:
+    \[
+        \rho = \sum_q f_q , \qquad \rho \vu = \sum_q f_q \mathbf{e}_q
+    \]
+
+    \begin{center}
+        \begin{tikzpicture}[scale=1.1]
+            \foreach \x/\y in {1/0,0/1,-1/0,0/-1,1/1,-1/1,-1/-1,1/-1} {
+                \draw[-{Stealth}, thick] (0,0) -- (\x,\y);
+            }
+            \fill (0,0) circle (2.5pt);
+            \node[right] at (1,0) {$\mathbf{e}_1$};
+            \node[above] at (0,1) {$\mathbf{e}_2$};
+            \node[left] at (-1,0) {$\mathbf{e}_3$};
+            \node[below] at (0,-1) {$\mathbf{e}_4$};
+            \node[above right] at (1,1) {$\mathbf{e}_5$};
+            \node[above left] at (-1,1) {$\mathbf{e}_6$};
+            \node[below left] at (-1,-1) {$\mathbf{e}_7$};
+            \node[below right] at (1,-1) {$\mathbf{e}_8$};
+        \end{tikzpicture}
+        \captionof{figure}{The nine D2Q9 velocities ($\mathbf{e}_0$ is the rest population at the centre).}
+    \end{center}
+\end{mypar}
+
+\subsection{Collide and Stream}
+
+\begin{mypar}
+    Each time step has two parts:
+    \begin{enumerate}
+        \item \textbf{Collision} (local): particles at each node collide , which relaxes the distribution towards a local equilibrium. With the BGK model\cite{bgk1954,qian1992} ,
+        \[
+            f_q^* = f_q - \frac{1}{\tau} \left( f_q - f_q^{\text{eq}}(\rho, \vu) \right)
+        \]
+        where $\tau$ is the relaxation time.
+        \item \textbf{Streaming} (moves data): each post-collision value moves one lattice link along its own direction , $f_q(\mathbf{x} + \mathbf{e}_q, t + 1) = f_q^*(\mathbf{x}, t)$.
+    \end{enumerate}
+    The equilibrium is a second-order expansion of the Maxwell-Boltzmann distribution ,
+    \[
+        f_q^{\text{eq}} = w_q \rho \left( 1 + 3 (\mathbf{e}_q \cdot \vu) + \frac{9}{2} (\mathbf{e}_q \cdot \vu)^2 - \frac{3}{2} |\vu|^2 \right)
+    \]
+    with weights $w_0 = 4/9$ , $w_{1..4} = 1/9$ , $w_{5..8} = 1/36$. These are chosen so that $f^{\text{eq}}$ has exactly the right density , momentum and momentum flux , which the test \code{equilibrium has the right moments} checks.
+
+    That is the whole algorithm. A multi-scale (Chapman-Enskog) expansion shows that , for slow flows , the moments $\rho$ and $\vu$ obey the Navier-Stokes equations with
+    \[
+        c_s^2 = \frac{1}{3} , \qquad p = c_s^2 \rho , \qquad \nu = c_s^2 \left( \tau - \frac{1}{2} \right) = \frac{2 \tau - 1}{6}
+    \]
+    in lattice units. So the viscosity is set by $\tau$ , and $\tau$ must stay above $1/2$.
+\end{mypar}
+
+\subsection{Where Did the Pressure Go?}
+
+\begin{mypar}
+    The LBM fluid is not exactly incompressible: the pressure is just $p = \rho / 3$ , like an ideal gas with sound speed $c_s = 1/\sqrt{3}$. Density varies a little , and pressure waves travel at finite speed instead of instantly. As long as the flow speed is small compared to $c_s$ (low \textit{Mach number} $\text{Ma} = |\vu| / c_s$) , the density changes are of order $\text{Ma}^2$ and the flow behaves as incompressible. That is why the LBM needs no Poisson equation: incompressibility is only approximate , with an error of order $\text{Ma}^2$ that we keep small by keeping velocities around $0.1$ or below in lattice units.
+
+    This also explains how LBM sets up a given Reynolds number. For a cavity of $n$ nodes with lid speed $U$ (in lattice units) , $Re = U n / \nu$. We pick $U = 0.1$ (small Mach number) , and then $\nu$ and $\tau$ follow. For $n = 96$ and $Re = 100$ , $\nu = 0.096$ and $\tau = 0.788$.
+\end{mypar}
+
+\subsection{Walls: Bounce-Back}
+
+\begin{mypar}
+    No-slip walls are where LBM is beautifully simple. A population that would stream into a wall comes back to the node it left , with its direction reversed: $f_{\bar{q}}(\mathbf{x}, t+1) = f_q^*(\mathbf{x}, t)$ , where $\bar{q}$ is the opposite of $q$. This \textit{halfway bounce-back} puts the effective wall halfway between the last fluid node and the (imaginary) node beyond it , and it is second-order accurate there. It also conserves mass exactly , which the test \code{mass is conserved exactly , walls or not} checks to $10^{-10}$.
+
+    For a moving wall with velocity $\mathbf{u}_w$ (the cavity lid) , the bounced population picks up momentum from the wall (Ladd\cite{ladd1994}):
+    \[
+        f_{\bar{q}}(\mathbf{x}, t+1) = f_q^*(\mathbf{x}, t) - 6 \, w_q \, \rho \, (\mathbf{e}_q \cdot \mathbf{u}_w)
+    \]
+    Complicated geometries (porous media , blood vessels) are handled the same way: mark which nodes are solid , and bounce back from them. That is one of the main reasons LBM is used.
+\end{mypar}
+
+\subsection{Body Forces: Guo's Scheme}
+
+\begin{mypar}
+    A constant force (like gravity , or a pressure gradient driving a channel flow) can be added to the collision step. The naive way introduces errors at second order , so the code uses the scheme of Guo , Zheng and Shi\cite{guo2002}: the velocity used in the equilibrium is shifted by half a force step , $\rho \vu = \sum_q f_q \mathbf{e}_q + \tfrac{1}{2} \mathbf{F}$ , and a forcing term $(1 - \tfrac{1}{2\tau}) w_q \left[ 3 (\mathbf{e}_q - \vu) + 9 (\mathbf{e}_q \cdot \vu) \mathbf{e}_q \right] \cdot \mathbf{F}$ is added to each population after collision.
+\end{mypar}
+
+\subsection{Tests and Results}
+
+\begin{mypar}
+    \begin{itemize}
+        \item \textbf{Poiseuille flow}: a channel , periodic in $x$ , walls at the top and bottom , driven by a constant force $g$. The exact solution is the parabola $u(y) = \frac{g}{2 \nu} y (H - y)$. The test runs it to steady state and matches the parabola to within $1\%$ of its peak , with $v = 0$ to round-off. Getting this right needs both the wall location (halfway) and the forcing (Guo) to be second order.
+        \item \textbf{Taylor-Green vortex}: on a periodic $64 \times 64$ lattice , the decaying vortex must lose amplitude as $e^{-2 \nu k^2 t}$ with $\nu = (2\tau - 1) / 6$ , and it does , to within $1\%$ after $2000$ steps. This checks the viscosity formula.
+        \item \textbf{Lid-driven cavity}: \code{./lbm case=cavity n=96} gets within $0.0052$ of Ghia's centreline velocities , about as close as the two Navier-Stokes solvers , from a completely different method. It needs $38\,400$ steps , at about $13.5$ million lattice updates per second on 4 threads (26 seconds).
+    \end{itemize}
+    The cost: LBM needs many small time steps , because $\dt$ is tied to the grid spacing and the lid speed is kept small for the Mach number. But each step is very cheap , and there is no global solve.
+\end{mypar}
+
+\begin{gpubox}
+    The LBM is the friendliest of all CFD methods for GPUs , and it is worth seeing why. Collision is purely local: each node reads its 9 values , does about 200 flops , and writes 9 values , with no neighbours involved. Streaming moves each value to exactly one neighbour , so every write has a unique destination and there are no races. There is no Poisson equation and no global reduction. So a GPU kernel runs one thread per node , often fusing collision and streaming into one pass , and reaches a large fraction of the memory bandwidth. LBM codes on a single GPU reach billions of lattice updates per second; our simple CPU code does $13.5$ million.
+
+    The bottleneck on both machines is memory: 9 doubles read and 9 written per node per step (144 bytes) for a couple of hundred flops. On the CPU , the layout matters a lot. Our code uses one array per direction (\textit{structure of arrays}) , so that streaming in direction $q$ is a contiguous shift of one array , which vectorizes and streams well. Storing the 9 values of a node together (\textit{array of structures}) would be better for collision and worse for streaming. The same trade-off exists on GPUs , where the structure-of-arrays layout also gives coalesced loads. Because there is so little arithmetic per byte , LBM is the method where the GPU's advantage in memory bandwidth translates most directly into speed.
+\end{gpubox}

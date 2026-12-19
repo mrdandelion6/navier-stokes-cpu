@@ -1,0 +1,71 @@
+\section{The Equations We Are Solving}
+\label{sec:equations}
+
+\begin{mypar}
+    Everything in this repository is about the incompressible Navier-Stokes equations ,
+    \begin{align}
+        \nabla \cdot \vu &= 0 \label{eq:continuity} \\
+        \pd{\vu}{t} + (\vu \cdot \nabla) \vu &= -\frac{1}{\rho} \nabla p + \nu \nabla^2 \vu + \mathbf{f} \label{eq:momentum}
+    \end{align}
+    where $\vu$ is the velocity field , $p$ the pressure , $\rho$ the (constant) density , $\nu$ the kinematic viscosity and $\mathbf{f}$ a body force per unit mass. The derivation of these two equations is in my paper , so here we only recall what each term does , since every numerical method below treats the terms separately.
+
+    \begin{itemize}
+        \item $\pd{\vu}{t}$ is the rate of change of velocity at a fixed point in space.
+        \item $(\vu \cdot \nabla) \vu$ is \textit{advection}: the flow carries its own velocity along with it. This is the only nonlinear term , and it is the source of almost every difficulty (shocks in 1D , turbulence in 3D).
+        \item $\nu \nabla^2 \vu$ is \textit{diffusion}: viscosity smooths out differences in velocity , the same way heat spreads out in a metal bar.
+        \item $-\frac{1}{\rho} \nabla p$ is the pressure force. In an incompressible fluid the pressure is not given by an equation of state; it is whatever it needs to be for equation \eqref{eq:continuity} to hold at every instant. This is what makes incompressible flow special , and Section \ref{sec:poisson} onwards is mostly about computing it.
+    \end{itemize}
+
+    Since $\rho$ is constant , we will absorb it into the pressure and write $p$ for $p / \rho$ from now on.
+\end{mypar}
+
+\subsection{The Reynolds Number}
+
+\begin{mypar}
+    If a flow has a typical speed $U$ and a typical length $L$ , we can measure velocity in units of $U$ , length in units of $L$ and time in units of $L / U$. Substituting $\vu = U \vu'$ , $\mathbf{x} = L \mathbf{x}'$ and $t = (L/U) t'$ into equation \eqref{eq:momentum} and dropping the primes gives
+    \[
+        \pd{\vu}{t} + (\vu \cdot \nabla) \vu = -\nabla p + \frac{1}{Re} \nabla^2 \vu , \qquad Re = \frac{U L}{\nu}
+    \]
+    so the whole problem depends on a single number , the \textit{Reynolds number} $Re$. It compares advection to diffusion. At small $Re$ (honey , bacteria) viscosity wins and the flow is smooth and orderly. At large $Re$ (air around a plane , water in a river) advection wins , thin layers form , and eventually the flow becomes turbulent. Most of our tests run at $Re = 100$ , where the flow is steady and has well-known reference solutions , and the methods behave in a way that is easy to check.
+\end{mypar}
+
+\subsection{Splitting the Problem into Model Equations}
+
+\begin{mypar}
+    Equation \eqref{eq:momentum} mixes three very different kinds of behaviour , and a numerical method has to handle each of them. It helps a lot to study each one on its own first , on a simple 1D equation where we know the exact answer:
+
+    \begin{center}
+    \begin{tabular}{llll}
+        \toprule
+        Term & Model equation & Type & Section \\
+        \midrule
+        $\nu \nabla^2 \vu$ & $u_t = \alpha u_{xx}$ (heat equation) & parabolic & \ref{sec:diffusion} \\
+        $(\vu \cdot \nabla) \vu$ , frozen & $u_t + a u_x = 0$ (linear advection) & hyperbolic & \ref{sec:advection} \\
+        $(\vu \cdot \nabla) \vu$ , nonlinear & $u_t + (u^2/2)_x = 0$ (Burgers) & hyperbolic & \ref{sec:burgers} \\
+        $\nabla p$ with $\nabla \cdot \vu = 0$ & $\nabla^2 p = g$ (Poisson) & elliptic & \ref{sec:poisson} \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+
+    The three types behave differently , and they need different numerical methods:
+    \begin{itemize}
+        \item \textbf{Parabolic} problems (diffusion) smooth things out. Information spreads in every direction , infinitely fast but fading with distance. Explicit methods for them have a harsh time step limit , so we often solve them implicitly.
+        \item \textbf{Hyperbolic} problems (advection) move things around at a finite speed along \textit{characteristics}. Information has a direction , and good methods respect it (``upwinding'').
+        \item \textbf{Elliptic} problems (Poisson) have no time at all: the solution at every point depends on the data everywhere , all at once. They are solved as one big linear system , and that solve is usually the most expensive part of an incompressible flow code.
+    \end{itemize}
+
+    After the model equations , Sections \ref{sec:projection} to \ref{sec:lbm} put the pieces together into five complete solvers for incompressible flow , each based on a different idea:
+    \begin{center}
+    \begin{tabular}{lll}
+        \toprule
+        Method & How it deals with pressure & File \\
+        \midrule
+        Projection on a MAC grid & solves a Poisson equation every step & \code{src/cavity.cpp} \\
+        Vorticity-streamfunction & eliminates pressure by taking the curl & \code{src/cavity.cpp} \\
+        Stable fluids (CUDA port) & Poisson equation , fixed iterations & \code{src/stable\_fluids3d.cpp} \\
+        Pseudo-spectral & exact projection in Fourier space & \code{src/spectral2d.cpp} \\
+        Lattice Boltzmann & slightly compressible , no Poisson solve & \code{src/lbm2d.cpp} \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+\end{mypar}

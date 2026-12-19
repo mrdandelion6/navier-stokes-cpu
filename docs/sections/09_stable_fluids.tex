@@ -1,0 +1,90 @@
+\section{Stable Fluids in 3D: Porting the CUDA Solver}
+\label{sec:stablefluids}
+
+\begin{mypar}
+    This section is about the solver from my paper: the 3D operator-splitting code in \code{fluid\_solver.cu} , which follows Stam's \textit{Stable Fluids}\cite{stam1999}. Here it is ported line by line to C++ with OpenMP , kept as close to the CUDA version as possible so the two can be compared directly , and then tested. Code: \code{src/stable\_fluids3d.cpp} , tests: \code{tests/test\_stable\_fluids3d.cpp} , program: \code{apps/stable\_fluids.cpp}.
+\end{mypar}
+
+\subsection{The Algorithm}
+
+\begin{mypar}
+    The fluid fills a box of $n_x \times n_y \times n_z$ cells with no-slip walls. All three velocity components and the pressure live at the cell centres (a collocated grid). Each step does , in order:
+    \begin{enumerate}
+        \item \textbf{Source}: add an upward jet with a little swirl in a Gaussian blob over the floor (same formula as \code{addSourceKernel}).
+        \item \textbf{Advect}: semi-Lagrangian advection (below).
+        \item \textbf{Diffuse}: one backward Euler step of $\vu_t = \nu \nabla^2 \vu$ , i.e. solve $(1 + 6 \alpha) \vu_{i,j,k} - \alpha \sum_{\text{6 neighbours}} \vu = \vu^0_{i,j,k}$ with $\alpha = \nu \dt / h^2$ , approximately , by a fixed number of relaxation sweeps (20 in the CUDA code).
+        \item \textbf{Project}: compute the divergence with central differences , solve the pressure Poisson equation with a fixed number of sweeps (30 in the CUDA code) , and subtract the central-difference pressure gradient.
+        \item \textbf{Walls}: set the velocity to zero on the boundary cells.
+    \end{enumerate}
+    This is the projection method of Section \ref{sec:projection} with two differences: implicit diffusion , and semi-Lagrangian advection.
+\end{mypar}
+
+\subsection{Semi-Lagrangian Advection}
+
+\begin{mypar}
+    Instead of computing fluxes , Stam's advection step follows the flow backwards. The value that arrives at cell centre $\mathbf{x}$ at the end of the step is whatever was at the \textit{departure point} $\mathbf{x} - \vu(\mathbf{x}) \dt$ at the start of it. The departure point is usually between grid points , so the old field is interpolated there (trilinearly , from the 8 surrounding cell centres):
+    \[
+        \vu^{\text{new}}(\mathbf{x}) = \vu^{\text{old}} \big( \mathbf{x} - \vu^{\text{old}}(\mathbf{x}) \, \dt \big)
+    \]
+    The interpolated value is a weighted average of old values with weights between $0$ and $1$ , so it can never exceed the largest old value: the scheme is \textit{unconditionally stable} , with no CFL limit at all. That is the ``stable'' in Stable Fluids and why it is so popular in graphics and games: you can take any time step you like. The price is heavy numerical diffusion (interpolation smears things , exactly like the upwind scheme of Section \ref{sec:advection} , which is in fact the 1D semi-Lagrangian scheme for $c \le 1$) , and it is not conservative.
+\end{mypar}
+
+\subsection{Three Bugs in the CUDA Code}
+
+\begin{mypar}
+    Porting the code line by line turned up three problems in the original. They are worth going through carefully , because all of them are easy to make in GPU code and hard to notice in the output: the simulation still \textit{looks} like a fluid.
+
+    \sh{1. A race condition in \code{diffuseKernel}.} The kernel computes
+    \begin{lstlisting}
+u_new[idx] = (u[idx] + alpha * (u_new[left] + u_new[right] + ...)) * rbeta;
+    \end{lstlisting}
+    It reads its neighbours from \code{u\_new} , the same array that the other threads are writing into at the same moment. Whether a thread sees a neighbour's old or new value depends on the order in which blocks happen to run , which is not defined , so the result is neither Jacobi nor Gauss-Seidel , and it changes from run to run. A correct Jacobi sweep reads only from the previous iterate and writes only to a different array. The CPU version does exactly that (\code{relax\_diffusion}) , and the test \code{Jacobi results do not depend on the number of threads} checks that one thread and all threads give bitwise identical answers.
+
+    \sh{2. The right-hand side gets lost.} In the same loop the host code swaps \code{d\_u} and \code{d\_u\_new} after every sweep. But \code{d\_u} is also the right-hand side $\vu^0$ of the implicit system. After the first swap the right-hand side is the latest iterate , so the loop does not solve one backward Euler step: each sweep is more like a new diffusion step on top of the last , and the fluid ends up much more viscous than $\nu$ says. The pressure solve has the same problem in a worse form:
+    \begin{lstlisting}
+solvePressureKernel<<<blocks, threads>>>(d_p, d_u_new, d_p, nx, ny, nz);
+    \end{lstlisting}
+    passes \code{d\_p} as both the pressure and the divergence (the divergence was computed into \code{d\_p}). After the first swap , \code{d\_p} points to the new pressure , so from the second sweep on the ``divergence'' in the formula is actually the pressure. The CPU version keeps a separate \code{div\_} array and separate copies \code{u0\_} , \code{v0\_} , \code{w0\_} of the right-hand side.
+
+    \sh{3. Too few sweeps.} Even with those fixed , 30 Jacobi sweeps are not nearly enough. From Section \ref{sec:poisson} , Jacobi needs $O(n^2)$ sweeps to remove smooth errors , and the divergence a flow creates is mostly smooth. To measure it , the tests fill the box with a pure gradient field $\vu = \nabla \phi$ , $\phi = \cos(\pi x / L) \cos(\pi y / L) \cos(\pi z / L)$ (chosen so that its normal component vanishes on the walls) , which a perfect projection would remove completely , and measure the RMS divergence left after \code{project()}:
+    \begin{center}
+    \begin{tabular}{rrrr}
+        \toprule
+        & & \multicolumn{2}{c}{divergence left} \\
+        $n$ & sweeps & Jacobi & red-black GS \\
+        \midrule
+        24 & 30 & 75\% & 59\% \\
+        24 & 300 & 11\% & 8\% \\
+        24 & 2000 & 8\% & 8\% \\
+        \midrule
+        48 & 30 & 93\% & 87\% \\
+        48 & 300 & 51\% & 28\% \\
+        48 & 2000 & 5\% & 5\% \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+    At the CUDA settings ($n = 48$ , 30 Jacobi sweeps) the projection removes only $7\%$ of the divergence. The flow is barely incompressible , and the finer the grid , the worse it gets. The test \code{30 Jacobi sweeps (the CUDA setting) leave most divergence behind} checks that $2000$ sweeps leave at least five times less divergence than 30. Red-black Gauss-Seidel helps (the test \code{red-black Gauss-Seidel beats Jacobi at equal sweeps}) , but the real fix is a better solver: multigrid would converge in a handful of cycles.
+\end{mypar}
+
+\subsection{Why the Divergence Never Reaches Zero}
+
+\begin{mypar}
+    Even after 2000 sweeps , $5$ to $8\%$ of the divergence is left. That is not the solver; it is the collocated grid of Section \ref{sec:projection}. The divergence and the gradient are both central differences over $2h$ , so the operator the projection really needs is $\nabla_{2h} \cdot \nabla_{2h}$ , a wide 7-point stencil reaching two cells away. But the Poisson solve uses the compact 7-point Laplacian with neighbours one cell away. The two agree for smooth fields but not for the shortest wavelengths , and the checkerboard mode of the pressure is invisible to the central-difference gradient. So the projection is only approximate , no matter how well the Poisson equation is solved. On the MAC grid of Section \ref{sec:projection} the divergence after projection is at the level of the solver tolerance ($10^{-9}$). This is the price of the simpler collocated layout.
+\end{mypar}
+
+\subsection{Other Tests}
+
+\begin{mypar}
+    \begin{itemize}
+        \item \code{without the source , kinetic energy never grows}: run the jet for 20 steps , switch it off , and check that the energy decreases monotonically over the next 30 steps. Advection by interpolation , diffusion and projection should all remove energy , never add it.
+        \item \code{the jet pushes fluid upwards}: after 30 steps the total vertical velocity is positive and the walls are still at rest.
+        \item \code{projection removes most of a gradient field}: with 2000 sweeps , both relaxation methods remove at least $90\%$ of the divergence and of the energy of a pure gradient field.
+    \end{itemize}
+    The program \code{./stable\_fluids n=48 steps=100} runs at about $12$ ms per step on 4 threads (around $9$ million cell updates per second) with the CUDA settings , and writes the velocity field as a VTK file for ParaView.
+\end{mypar}
+
+\begin{gpubox}
+    The first two bugs are \textit{GPU-style} bugs. On a CPU with a sequential loop , reading and writing the same array is just Gauss-Seidel , which is fine. It only becomes a race when thousands of threads run the loop body at the same time with no defined order. The usual GPU rule is: \textbf{within one kernel launch , never read an array that some other thread is writing}. Either use two buffers (Jacobi) , or split the grid into colours that do not touch (red-black) and launch one kernel per colour. The pointer-swapping bug is easier to make on a GPU too , because device memory is reused through raw pointers to avoid allocations. On the CPU , with OpenMP , the same rules apply to every \code{parallel for} , and the thread-count test is a cheap way to catch a violation: a correct parallel Jacobi sweep must give bitwise the same answer on any number of threads.
+
+    Semi-Lagrangian advection has a different cost profile on the two machines. Each cell reads its 8 interpolation points from an arbitrary place in memory (wherever the departure point lands). On a GPU , neighbouring threads then read scattered addresses , which breaks coalescing , and the step becomes bound by memory latency; GPUs mitigate this with texture memory , whose hardware does trilinear interpolation for free. On a CPU the departure points of neighbouring cells are close to each other (the velocity is smooth) , so the reads mostly hit cache , and the step is cheap.
+\end{gpubox}

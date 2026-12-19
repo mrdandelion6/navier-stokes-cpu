@@ -1,0 +1,124 @@
+\section{Advection: Moving Things Around}
+\label{sec:advection}
+
+\begin{mypar}
+    The advection term $(\vu \cdot \nabla) \vu$ , with the velocity frozen to a constant $a$ and in 1D , is the linear advection equation
+    \[
+        \pd{u}{t} + a \pd{u}{x} = 0
+    \]
+    Its exact solution is $u(x, t) = u_0(x - at)$: the initial profile slides to the right at speed $a$ without changing shape. That makes it the perfect test equation , because every change of shape in a numerical solution is an error we can see. LeVeque's book\cite{leveque2002} covers everything in this section and the next in much more depth. We use a periodic domain $[0, 1)$ , so after time $t = 1 / a$ the exact solution is back where it started. Code: \code{src/advection1d.cpp} , tests: \code{tests/test\_advection1d.cpp}.
+\end{mypar}
+
+\subsection{Finite Volumes}
+
+\begin{mypar}
+    From here on we use cell averages $u_i$ and write the equation in \textit{conservation form} $u_t + F(u)_x = 0$ with flux $F = a u$. Integrating over cell $i$ and over one time step gives exactly
+    \[
+        u_i^{n+1} = u_i^n - \frac{\dt}{\dx} \left( F_{i+1/2} - F_{i-1/2} \right)
+    \]
+    where $F_{i+1/2}$ is the time-averaged flux through the face between cells $i$ and $i+1$. This is not an approximation yet; all the approximation goes into how we estimate the face fluxes. Whatever we choose , the flux that leaves one cell enters its neighbour , so the total $\sum_i u_i$ is conserved exactly. The test \code{every scheme conserves the total exactly} checks this to round-off for all four schemes. For Navier-Stokes this is conservation of mass and momentum , which is why finite volumes are the standard in CFD (and the method in my CUDA code).
+
+    All schemes below depend on $\dt$ and $\dx$ only through the \textit{Courant number}
+    \[
+        c = \frac{a \dt}{\dx}
+    \]
+    which is how many cells the exact solution moves in one step.
+\end{mypar}
+
+\subsection{The Obvious Scheme Fails: FTCS}
+
+\begin{mypar}
+    Copying the heat equation approach , we would use the central difference for $u_x$ and forward Euler in time ,
+    \[
+        u_i^{n+1} = u_i^n - \frac{c}{2} \left( u_{i+1}^n - u_{i-1}^n \right) , \qquad G = 1 - i c \sin \theta
+    \]
+    But $|G|^2 = 1 + c^2 \sin^2 \theta > 1$ for every $c > 0$: this scheme is unstable for \textit{every} time step. Diffusion is forgiving and advection is not. A centred scheme ignores which way information is flowing , and for advection that turns out to matter.
+\end{mypar}
+
+\subsection{Upwind and the CFL Condition}
+
+\begin{mypar}
+    Information travels from left to right when $a > 0$ , so the new value in cell $i$ should be built from cell $i$ and the cell \textit{upwind} of it , $i - 1$. Taking the face flux from the upwind cell , $F_{i+1/2} = a u_i$ , gives
+    \[
+        u_i^{n+1} = u_i^n - c \left( u_i^n - u_{i-1}^n \right) , \qquad G = 1 - c \left( 1 - e^{-i \theta} \right)
+    \]
+    and a short calculation gives $|G|^2 = 1 - 2c(1 - c)(1 - \cos \theta)$ , which is at most $1$ exactly when $0 \le c \le 1$. (For $a < 0$ we use cell $i + 1$ instead; the code checks the sign.)
+
+    The condition $c \le 1$ is the \textit{CFL condition} of Courant , Friedrichs and Lewy\cite{cfl1928}. It has a lovely interpretation: in one step the exact solution at cell $i$ comes from a point $a \dt$ to its left , and the scheme only looks one cell to the left. If $a \dt > \dx$ , the true information comes from outside what the scheme can see , and no scheme can converge that way. Every explicit method for advection has a limit of this kind.
+
+    Upwind works , but it is only first order and very \textit{diffusive}. Expanding the scheme in Taylor series shows that it actually solves (to higher order)
+    \[
+        u_t + a u_x = \frac{a \dx}{2} (1 - c) \, u_{xx}
+    \]
+    the so-called \textit{modified equation}. Upwind adds an artificial viscosity proportional to $\dx$ , and sharp features get smeared out. In a Navier-Stokes code that numerical viscosity can easily be larger than the physical one , and the simulated fluid ends up behaving like honey.
+\end{mypar}
+
+\subsection{Lax-Friedrichs and Lax-Wendroff}
+
+\begin{mypar}
+    Two classical fixes of the centred scheme:
+    \begin{itemize}
+        \item \textbf{Lax-Friedrichs}: replace $u_i^n$ by the neighbour average , $u_i^{n+1} = \tfrac{1}{2}(u_{i+1}^n + u_{i-1}^n) - \tfrac{c}{2}(u_{i+1}^n - u_{i-1}^n)$. It is stable for $|c| \le 1$ , first order , and even more diffusive than upwind. It does not need to know the direction of the flow , which makes it useful for systems of equations.
+        \item \textbf{Lax-Wendroff}\cite{laxwendroff1960}: use the PDE itself to get the second-order Taylor term in time , $u_{tt} = a^2 u_{xx}$ , which gives
+        \[
+            u_i^{n+1} = u_i^n - \frac{c}{2} \left( u_{i+1}^n - u_{i-1}^n \right) + \frac{c^2}{2} \left( u_{i+1}^n - 2 u_i^n + u_{i-1}^n \right)
+        \]
+        It is second order in space and time and stable for $|c| \le 1$. The tests measure order $1.0$ for upwind and $2.0$ for Lax-Wendroff on a smooth sine wave.
+    \end{itemize}
+    But Lax-Wendroff has a new problem. Its leading error is not diffusive but \textit{dispersive} (a third-derivative term): different wavelengths travel at slightly different speeds. Near a jump , where all wavelengths are present , this shows up as wiggles. Advect a square wave and the solution overshoots above $1$ and undershoots below $0$ (the test checks it overshoots past $1.05$). For a density or a concentration that is physically impossible , and in a nonlinear problem it can make the computation blow up.
+\end{mypar}
+
+\subsection{Godunov's Theorem}
+
+\begin{mypar}
+    So we have a first-order scheme that smears and a second-order scheme that wiggles. This is no accident:
+
+    \begin{thm}[Theorem (Godunov , 1959).]{}
+        A linear scheme for $u_t + a u_x = 0$ that never creates new maxima or minima (a \textit{monotone} scheme) is at most first-order accurate.
+    \end{thm}
+
+    The key word is \textit{linear}: a scheme whose coefficients do not depend on the solution. The way around the theorem is to build schemes that are second order where the solution is smooth and switch to first order near jumps , deciding where to switch from the data itself. That makes the scheme nonlinear even for a linear equation.
+\end{mypar}
+
+\subsection{MUSCL Reconstruction and Slope Limiters}
+
+\begin{mypar}
+    Upwind treats each cell as a constant. Van Leer's MUSCL approach\cite{vanleer1979} instead reconstructs a straight line in each cell , $u(x) = u_i + \sigma_i (x - x_i) / \dx$ , and evaluates the flux from the values at the faces:
+    \[
+        u_{i+1/2}^{L} = u_i + \tfrac{1}{2} \sigma_i , \qquad u_{i+1/2}^{R} = u_{i+1} - \tfrac{1}{2} \sigma_{i+1} , \qquad F_{i+1/2} = \begin{cases} a \, u^L_{i+1/2} & a \ge 0 \\ a \, u^R_{i+1/2} & a < 0 \end{cases}
+    \]
+    The slope $\sigma_i$ is built from the differences on each side , $\Delta^- = u_i - u_{i-1}$ and $\Delta^+ = u_{i+1} - u_i$ , by a \textit{slope limiter}. All the limiters return $0$ when $\Delta^-$ and $\Delta^+$ have opposite signs (the cell is a local extremum , or sits next to a jump) , which drops the scheme back to upwind exactly there. Otherwise (\code{include/nscpu/limiters.hpp}):
+    \begin{center}
+    \begin{tabular}{ll}
+        \toprule
+        Limiter & Slope when $\Delta^- \Delta^+ > 0$ \\
+        \midrule
+        minmod & the smaller of $\Delta^-$ and $\Delta^+$ (in absolute value) \\
+        van Leer & $2 \Delta^- \Delta^+ / (\Delta^- + \Delta^+)$ (harmonic mean) \\
+        MC & $\operatorname{sign} \cdot \min(2|\Delta^-| , 2|\Delta^+| , |\Delta^- + \Delta^+| / 2)$ \\
+        superbee & $\operatorname{sign} \cdot \max(\min(2|\Delta^-|, |\Delta^+|) , \min(|\Delta^-|, 2|\Delta^+|))$ \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+    Minmod is the most cautious (smoothest , most smearing) and superbee the most aggressive (sharpest jumps , but it squares off smooth peaks). Van Leer and MC sit in between and are good defaults.
+
+    These limiters make the scheme \textit{total variation diminishing} (TVD): the total variation $\sum_i |u_{i+1} - u_i|$ never grows , so no new wiggles can appear. The test \code{TVD limiters create no new extrema on a square wave} checks that all four limiters keep a square wave between $0$ and $1$ to round-off.
+
+    There is a price , and the tests measure it. At a smooth maximum , like the top of a sine wave , $\Delta^-$ and $\Delta^+$ have opposite signs too , so the limiter clips the slope there even though nothing is wrong. Away from the extrema MUSCL is second order , and the average ($L^1$) error converges at $1.9$ to $2.0$. But the maximum error sits at the extrema , and it converges at only about $1.0$ to $1.4$. This is a theorem about all TVD schemes , not a bug in the code. Without a limiter (the \code{Unlimited} slope $(\Delta^- + \Delta^+)/2$ , Fromm's scheme) we get a clean second order , and wiggles again.
+\end{mypar}
+
+\subsection{Time Stepping: SSP Runge-Kutta}
+
+\begin{mypar}
+    With the reconstruction , the space-discretized equations are $du_i/dt = L(u)_i = -(F_{i+1/2} - F_{i-1/2}) / \dx$ , and we still need a time integrator. Forward Euler is only first order. The classical RK4 would spoil the TVD property. The right tool is the \textit{strong stability preserving} RK3 scheme of Shu and Osher\cite{shu1988}:
+    \begin{align*}
+        u^{(1)} &= u^n + \dt \, L(u^n) \\
+        u^{(2)} &= \tfrac{3}{4} u^n + \tfrac{1}{4} \left( u^{(1)} + \dt \, L(u^{(1)}) \right) \\
+        u^{n+1} &= \tfrac{1}{3} u^n + \tfrac{2}{3} \left( u^{(2)} + \dt \, L(u^{(2)}) \right)
+    \end{align*}
+    Every stage is a forward Euler step , and the stages are combined with positive weights that add to one. So if a single Euler step is TVD (which it is for $c \le 1/2$ with these limiters) , the whole RK3 step is TVD too , and it is third order in time.
+\end{mypar}
+
+\begin{gpubox}
+    Every scheme here is a \textit{stencil}: the new value of cell $i$ depends on a fixed handful of neighbours. That is the friendliest pattern for both kinds of hardware. On a GPU , one thread per cell , with neighbouring threads reading neighbouring memory (\textit{coalesced} loads). On a CPU , one core per block of cells , streaming through memory in order , with the compiler turning the inner loop into SIMD instructions. Two things differ. The limiters contain branches (\code{if} $\Delta^- \Delta^+ \le 0$) , and on a GPU the 32 threads of a warp that take different branches run one after the other , while a CPU core just predicts the branch. And SSP-RK3 needs three passes over the data per step , so for these cheap stencils the speed is set by memory bandwidth , not arithmetic , on both kinds of hardware. The GPU wins mostly because its memory is several times faster.
+\end{gpubox}

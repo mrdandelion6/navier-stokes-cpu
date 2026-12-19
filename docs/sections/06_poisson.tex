@@ -1,0 +1,188 @@
+\section{The Poisson Equation and Iterative Solvers}
+\label{sec:poisson}
+
+\begin{mypar}
+    Every incompressible flow solver in this repository except one (the lattice Boltzmann method) spends most of its time solving a Poisson equation ,
+    \[
+        \nabla^2 \phi = f
+    \]
+    for the pressure (Sections \ref{sec:projection} and \ref{sec:stablefluids}) or the streamfunction (Section \ref{sec:vorticity}). It is worth understanding this one problem really well , because the choice of solver changes the run time of a whole simulation by factors of a hundred or more. Code: \code{src/poisson.cpp} , tests: \code{tests/test\_poisson.cpp} , benchmark: \code{apps/solvers\_bench.cpp}.
+
+    We work on the unit square split into $n \times n$ cells of size $h = 1/n$ , with $\phi_{i,j}$ at the cell centres , and replace $\nabla^2$ by the 5-point Laplacian \eqref{eq:fivepoint}. That gives one equation per cell ,
+    \begin{equation}
+        \phi_{i+1,j} + \phi_{i-1,j} + \phi_{i,j+1} + \phi_{i,j-1} - 4 \phi_{i,j} = h^2 f_{i,j} \label{eq:discretepoisson}
+    \end{equation}
+    so $N = n^2$ unknowns coupled in a sparse linear system $A \phi = b$ with (at most) five non-zeros per row. The test \code{the discrete Laplacian is second-order accurate} checks the truncation error for all boundary types.
+\end{mypar}
+
+\subsection{Boundary Conditions with Ghost Cells}
+
+\begin{mypar}
+    At the edge of the grid , equation \eqref{eq:discretepoisson} refers to a neighbour outside the domain. We imagine a \textit{ghost cell} there and set its value so that the boundary condition holds at the face between the two cells:
+    \begin{itemize}
+        \item \textbf{Dirichlet} ($\phi = 0$ on the wall): the face value is the average of the edge cell and the ghost , so $\phi_{\text{ghost}} = -\phi_{\text{edge}}$.
+        \item \textbf{Neumann} ($\partial \phi / \partial n = 0$ , no flux through the wall): the difference across the face must vanish , so $\phi_{\text{ghost}} = +\phi_{\text{edge}}$. This is the condition for pressure at a solid wall.
+        \item \textbf{DirichletNode}: for node-based grids (the streamfunction in Section \ref{sec:vorticity}) the wall nodes themselves carry the boundary value $0$ , so $\phi_{\text{ghost}} = 0$.
+    \end{itemize}
+    In all three cases the ghost is a fixed multiple $g \in \{-1, +1, 0\}$ of the edge value , so the code folds it straight into the diagonal coefficient: an edge cell has diagonal $-4 + g$ per missing neighbour (the \code{stencil} helper). No extra storage is needed.
+\end{mypar}
+
+\subsection{The Pure Neumann Problem}
+
+\begin{mypar}
+    With Neumann conditions on every wall , adding a constant to $\phi$ changes nothing , so the matrix $A$ is \textit{singular}: its null space is the constant vector. The divergence theorem also gives a \textit{compatibility condition}: integrating $\nabla^2 \phi = f$ over the domain gives $\oint \partial \phi / \partial n \, dS = \int f \, dV$ , and the left side is zero. So the problem only has a solution if $\sum_{i,j} f_{i,j} = 0$. In a flow solver this always holds in exact arithmetic (the net flow into a closed box is zero) , but round-off makes it hold only approximately.
+
+    The code handles both issues the same way: it removes the mean from $f$ before solving (\code{compatible\_rhs}) and removes the mean from $\phi$ after every iteration (\code{remove\_mean}) , so the answer is the unique zero-mean solution. The test \code{Neumann solves return the zero-mean solution} adds a constant $3$ to $f$ (an incompatible part) and starts from $\phi = 5$ , and still gets the right answer.
+\end{mypar}
+
+\subsection{Why Not Gaussian Elimination?}
+
+\begin{mypar}
+    For $n = 256$ we have $N = 65\,536$ unknowns. A dense matrix would need $N^2 \times 8$ bytes $\approx 34$ GB and $N^3 / 3 \approx 10^{14}$ operations. Banded elimination is better (the bandwidth is $n$ , so $O(n^4)$ work) , and sparse direct solvers with clever orderings are better still , but for a time-dependent flow , where the right-hand side changes every step and a good starting guess (last step's answer) is always available , \textit{iterative methods} are the natural choice. They only need to apply the 5-point stencil , never store $A$ , and can stop as soon as the answer is good enough.
+
+    All iterative solvers stop when the relative residual $\| f - \nabla_h^2 \phi \| / \| f \|$ (root-mean-square norms) falls below a tolerance.
+\end{mypar}
+
+\subsection{Jacobi Iteration}
+
+\begin{mypar}
+    Solve equation \eqref{eq:discretepoisson} for $\phi_{i,j}$ , using the \textit{old} values of the neighbours:
+    \[
+        \phi^{k+1}_{i,j} = \frac{1}{4} \left( \phi^k_{i+1,j} + \phi^k_{i-1,j} + \phi^k_{i,j+1} + \phi^k_{i,j-1} - h^2 f_{i,j} \right)
+    \]
+    Every cell is updated independently , so this is perfectly parallel , and it is what my CUDA code uses. The catch is speed of convergence. The error $e^k = \phi^k - \phi$ is multiplied every sweep by the iteration matrix , whose eigenvectors are the discrete sine modes $\sin(p \pi x) \sin(q \pi y)$ with eigenvalues
+    \[
+        \lambda_{p,q} = \frac{1}{2} \left( \cos (p \pi h) + \cos (q \pi h) \right)
+    \]
+    The smoothest mode $p = q = 1$ has $\lambda = \cos(\pi h) \approx 1 - \pi^2 h^2 / 2$. Reducing it by a factor $10^{-8}$ takes about $\ln(10^8) / (\pi^2 h^2 / 2) \approx 3.7 n^2$ sweeps. The benchmark confirms the $n^2$ growth: $3\,780$ sweeps at $n = 32$ , $15\,110$ at $n = 64$ , $60\,450$ at $n = 128$.
+
+    This is the crucial insight for everything that follows: \textbf{Jacobi kills high-frequency (rough) error in a few sweeps , but smooth error takes forever} , because each sweep only moves information one cell. That is called \textit{smoothing} , and multigrid will exploit it.
+
+    \sh{The Neumann trap.} With Neumann conditions there is a second problem. The checkerboard mode $(-1)^{i+j}$ has eigenvalue exactly $-1$ , so Jacobi flips its sign every sweep and never reduces it. In the test \code{plain Jacobi stalls on the pure Neumann problem} , the residual gets stuck around $10^{-2}$ forever. The fix is \textit{weighted Jacobi} , $\phi^{k+1} = \phi^k + w (\phi^{k+1}_{\text{Jacobi}} - \phi^k)$ with $w < 1$ , which maps the eigenvalue $-1$ to $1 - 2w$ (for $w = 0.8$ , to $-0.6$). The option \code{PoissonOptions::jacobi\_weight} does this.
+\end{mypar}
+
+\subsection{Gauss-Seidel and Red-Black SOR}
+
+\begin{mypar}
+    \textit{Gauss-Seidel} uses each new value as soon as it is computed. Sweeping in the usual order (\textit{lexicographic}: $i$ fast , then $j$) , the cells to the left and below are already updated:
+    \[
+        \phi^{k+1}_{i,j} = \frac{1}{4} \left( \phi^k_{i+1,j} + \phi^{k+1}_{i-1,j} + \phi^k_{i,j+1} + \phi^{k+1}_{i,j-1} - h^2 f_{i,j} \right)
+    \]
+    For this problem it converges exactly twice as fast as Jacobi (its spectral radius is $\cos^2(\pi h)$) , and the test checks the iteration ratio is $0.5$. It also needs no second array. But now every cell waits for its neighbour , so as written it is a sequential loop.
+
+    \textit{Successive over-relaxation} (SOR\cite{young1950}) takes the Gauss-Seidel update and overshoots it by a factor $\omega \in (1, 2)$:
+    \[
+        \phi_{i,j} \leftarrow \phi_{i,j} + \omega \left( \phi^{\text{GS}}_{i,j} - \phi_{i,j} \right)
+    \]
+    For the model problem the best choice is known exactly ,
+    \[
+        \omega_{\text{opt}} = \frac{2}{1 + \sin(\pi h)}
+    \]
+    ($\approx 1.82$ for $n = 32$ , approaching $2$ as $n$ grows) , and the spectral radius drops from $1 - O(h^2)$ to $\omega_{\text{opt}} - 1 \approx 1 - 2 \pi h$. So the number of sweeps grows like $n$ instead of $n^2$: $125$ , $260$ , $530$ , $1\,085$ in the benchmark for $n = 32$ to $256$ , doubling each time.
+
+    To make it parallel we colour the cells like a chessboard: \textit{red} when $i + j$ is even , \textit{black} when odd. Every red cell's four neighbours are black and vice versa. So we can update \textit{all} red cells at once (they only read black values) and then all black cells. This \textit{red-black ordering} has the same convergence theory as lexicographic SOR , and each half-sweep is as parallel as Jacobi. The code uses it for SOR and as the multigrid smoother.
+\end{mypar}
+
+\subsection{Conjugate Gradients}
+
+\begin{mypar}
+    The conjugate gradient method of Hestenes and Stiefel\cite{hestenes1952} works for any \textit{symmetric positive definite} matrix. Our $\nabla_h^2$ is symmetric and negative definite , so we solve $A \phi = b$ with $A = -\nabla_h^2$ , $b = -f$. Solving $A \phi = b$ is the same as minimizing the quadratic
+    \[
+        Q(\phi) = \tfrac{1}{2} \phi^T A \phi - b^T \phi
+    \]
+    whose gradient is $A \phi - b = -r$. Steepest descent (always step along the residual $r$) zig-zags badly in long narrow valleys. CG instead chooses each search direction $p_k$ to be \textit{$A$-conjugate} to all previous ones ($p_k^T A p_j = 0$) , so that a minimization along $p_k$ never undoes the earlier ones:
+    \begin{align*}
+        \alpha_k &= \frac{r_k^T r_k}{p_k^T A p_k} , & \phi_{k+1} &= \phi_k + \alpha_k p_k , & r_{k+1} &= r_k - \alpha_k A p_k \\
+        \beta_k &= \frac{r_{k+1}^T r_{k+1}}{r_k^T r_k} , & p_{k+1} &= r_{k+1} + \beta_k p_k
+    \end{align*}
+    Each iteration costs one stencil application ($A p_k$) , two dot products and three vector updates. The error after $k$ steps is bounded by
+    \[
+        \frac{\| e_k \|_A}{\| e_0 \|_A} \le 2 \left( \frac{\sqrt{\kappa} - 1}{\sqrt{\kappa} + 1} \right)^k
+    \]
+    where $\kappa$ is the condition number of $A$. For the Laplacian $\kappa \approx 4 / (\pi^2 h^2)$ , so $\sqrt{\kappa} \propto n$ and CG , like optimal SOR , needs $O(n)$ iterations ($88$ , $180$ , $361$ , $732$ in the benchmark) , but without having to know $\omega$ , and with a smaller constant. Shewchuk's notes\cite{shewchuk1994} are the gentlest full derivation I know of.
+
+    There is a nice quirk here. In exact arithmetic CG finishes in at most as many iterations as $A$ has distinct eigenvalues in the expansion of the starting residual. The classic test problem $f = \sin(\pi x)\sin(\pi y)$ is exactly one eigenvector of the discrete Laplacian , so CG solves it in \textit{one} iteration (the test \code{sin(pi x) sin(pi y) is an eigenvector} checks this). That makes it useless for comparing solvers , so the benchmark and the ranking tests use $\phi = \sin(\pi x) \sin(\pi y) e^{x + y}$ , which contains every mode.
+
+    For the Neumann problem , $A$ is only semi-definite. CG still works if the residual is kept orthogonal to the null space , which the code does by removing the mean of $r$ every iteration.
+\end{mypar}
+
+\subsection{Multigrid}
+
+\begin{mypar}
+    All the methods so far need more iterations on finer grids. Multigrid\cite{brandt1977,briggs2000} does not: it solves the problem in a fixed number of cycles regardless of $n$ , so its total cost is $O(N)$ , proportional to the number of unknowns. That is the best possible.
+
+    It combines two observations:
+    \begin{enumerate}
+        \item A few Gauss-Seidel sweeps remove the \textit{rough} part of the error very quickly , leaving a smooth error.
+        \item A smooth error can be represented accurately on a \textit{coarser} grid , and on the coarser grid it looks rougher (fewer cells per wavelength) , so smoothing works on it again. And the coarse grid has a quarter as many cells , so it is cheap.
+    \end{enumerate}
+    One \textit{V-cycle} on grid $h$ (\code{v\_cycle} in the code) goes like this:
+    \begin{enumerate}
+        \item \textbf{Pre-smooth}: two red-black Gauss-Seidel sweeps on $\nabla_h^2 \phi = f$.
+        \item \textbf{Residual}: $r = f - \nabla_h^2 \phi$. The remaining error $e$ satisfies $\nabla_h^2 e = r$ exactly , and it is smooth.
+        \item \textbf{Restrict}: move $r$ to the grid with spacing $2h$. For cell-centred grids each coarse cell is the average of its four children.
+        \item \textbf{Coarse solve}: solve $\nabla_{2h}^2 e_{2h} = r_{2h}$ by calling the V-cycle recursively , until the grid is $4 \times 4$ , where it is solved directly with CG.
+        \item \textbf{Prolong and correct}: interpolate $e_{2h}$ back to grid $h$ (bilinearly: each fine cell takes $\tfrac{9}{16}$ of its parent , $\tfrac{3}{16}$ of each of the two nearest coarse neighbours and $\tfrac{1}{16}$ of the diagonal one) and add it to $\phi$.
+        \item \textbf{Post-smooth}: two more sweeps , to clean up the roughness the interpolation introduced.
+    \end{enumerate}
+    The work on each coarser level is a quarter of the one above , so a whole V-cycle costs about $\tfrac{4}{3}$ of the work on the finest grid. And each cycle reduces the error by a roughly constant factor (about $0.1$ here) , independent of $n$. The benchmark shows $7$ cycles for every grid size from $32$ to $256$ , and the test \code{multigrid needs about the same number of cycles on any grid} checks that $n = 32$ and $n = 256$ need nearly the same count.
+
+    \begin{center}
+        \begin{tikzpicture}[scale=0.9]
+            \foreach \x/\y/\l in {0/3/{$h$},1/2/{$2h$},2/1/{$4h$},3/0/{$8h$},4/1/{$4h$},5/2/{$2h$},6/3/{$h$}} {
+                \fill (\x,\y) circle (3pt);
+            }
+            \draw[thick] (0,3) -- (1,2) -- (2,1) -- (3,0) -- (4,1) -- (5,2) -- (6,3);
+            \node[left] at (0,3) {\small fine $h$};
+            \node[left] at (1,2) {\small $2h$};
+            \node[left] at (2,1) {\small $4h$};
+            \node[below] at (3,0) {\small coarsest: solve};
+            \node at (1.0,3.0) {\small smooth , restrict};
+            \node at (5.0,3.0) {\small prolong , smooth};
+        \end{tikzpicture}
+        \captionof{figure}{One V-cycle: smooth and restrict on the way down , solve on the coarsest grid , interpolate and smooth on the way up.}
+    \end{center}
+\end{mypar}
+
+\subsection{Comparison}
+
+\begin{mypar}
+    The output of \code{./solvers\_bench sizes=32,64,128,256} (tolerance $10^{-8}$ , 4 threads):
+    \begin{center}
+    \begin{tabular}{rlrr}
+        \toprule
+        $n$ & solver & iterations & time (s) \\
+        \midrule
+        64 & Jacobi & 15\,110 & 0.19 \\
+        64 & Gauss-Seidel & 7\,560 & 0.48 \\
+        64 & SOR (red-black) & 260 & 0.004 \\
+        64 & CG & 180 & 0.004 \\
+        64 & multigrid & 7 & 0.003 \\
+        \midrule
+        128 & Jacobi & 60\,450 & 3.29 \\
+        128 & Gauss-Seidel & 30\,240 & 7.27 \\
+        128 & SOR (red-black) & 530 & 0.057 \\
+        128 & CG & 361 & 0.029 \\
+        128 & multigrid & 7 & 0.005 \\
+        \midrule
+        256 & SOR (red-black) & 1\,085 & 0.34 \\
+        256 & CG & 732 & 0.19 \\
+        256 & multigrid & 7 & 0.023 \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+    All solvers stop at the same discretization error ($2.5 \times 10^{-4}$ at $n = 128$ , dropping by $4$ per refinement: second order). The theory predicts the iteration counts exactly: $O(n^2)$ , $O(n^2)$ , $O(n)$ , $O(n)$ , $O(1)$. At $n = 128$ multigrid is about $650$ times faster than Jacobi.
+
+    Notice one more thing: Gauss-Seidel needs half the sweeps of Jacobi but takes more than twice as long. That is entirely the hardware. The lexicographic Gauss-Seidel loop is sequential and runs on one core , while Jacobi runs on four. Red-black SOR gets both benefits at once.
+\end{mypar}
+
+\begin{gpubox}
+    This is where CPUs and GPUs differ the most , and it is worth going through each solver.
+    \begin{itemize}
+        \item \textbf{Jacobi} is the natural GPU solver: one thread per cell , two arrays , no dependencies. It is the slowest to converge , but a GPU can do thousands of sweeps per second on a large grid , which hides that for a while. On a CPU , Jacobi is rarely the right choice.
+        \item \textbf{Lexicographic Gauss-Seidel} cannot run on a GPU at all without reordering. \textbf{Red-black} ordering fixes that: two kernel launches per sweep (one per colour) , each fully parallel. The cost is that each launch reads every other cell , so memory access is strided , which hurts coalescing a little.
+        \item \textbf{CG} needs two dot products per iteration , which are global reductions. On a GPU each one is a synchronization point with a tiny result copied back to the host , and for moderate grids those latencies , not arithmetic , dominate. On a CPU a dot product is just a fast loop.
+        \item \textbf{Multigrid} has the best complexity everywhere , but its coarse levels are tiny. A $4 \times 4$ grid has 16 cells: on a CPU that is a few nanoseconds , but on a GPU it is a kernel launch (a few microseconds) to do almost nothing , with most of the device idle. GPU multigrid codes stop coarsening early , or solve the coarse levels on the CPU. Multigrid on the CPU is simple and fast , which is one of the CPU's real strengths here.
+    \end{itemize}
+    The lesson is that the convergence rate and the parallelism of a method are separate things , and the best method on a given machine depends on both. My CUDA code used fixed Jacobi iteration counts (20 for diffusion , 30 for pressure); Section \ref{sec:stablefluids} shows how far from converged that leaves the pressure.
+\end{gpubox}

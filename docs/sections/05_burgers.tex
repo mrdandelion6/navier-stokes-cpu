@@ -1,0 +1,65 @@
+\section{Nonlinear Advection: Burgers' Equation}
+\label{sec:burgers}
+
+\begin{mypar}
+    In Navier-Stokes the velocity is not a fixed constant: the flow carries itself. The 1D model of that is the inviscid Burgers equation ,
+    \[
+        \pd{u}{t} + u \pd{u}{x} = 0 \qquad \text{or, in conservation form ,} \qquad \pd{u}{t} + \pd{}{x} \left( \frac{u^2}{2} \right) = 0
+    \]
+    Now each point of the profile moves at its own speed $u$. Code: \code{src/burgers1d.cpp} , tests: \code{tests/test\_burgers1d.cpp}.
+\end{mypar}
+
+\subsection{Characteristics and Shocks}
+
+\begin{mypar}
+    Along a curve $x(t)$ with $dx/dt = u$ , the chain rule gives $\frac{d}{dt} u(x(t), t) = u_t + u \, u_x = 0$. So $u$ is constant along these \textit{characteristics} , and since the speed is $u$ itself , they are straight lines. The solution can be written implicitly as
+    \[
+        u(x, t) = u_0 \big( x - u(x, t) \, t \big)
+    \]
+    and the test \code{smooth solution converges before the shock forms} computes it exactly this way (by fixed-point iteration) for $u_0 = \tfrac{1}{2} + \tfrac{1}{4} \sin(2 \pi x)$.
+
+    The trouble is that where $u_0$ decreases , fast fluid sits behind slow fluid , and the characteristics cross. At the first crossing time (the \textit{breaking time} $t_b = -1 / \min u_0'$ , which is $1 / (\tfrac{1}{4} \cdot 2\pi) \approx 0.64$ for our $u_0$) the profile becomes vertical , and after that the formula would give several values of $u$ at the same point. Physically , a \textit{shock} forms: a jump in $u$. Our smooth test stops at $t = 0.3$ , safely before breaking. Upwind (Godunov with no limiter) shows order $1.0$ there and MUSCL with the MC limiter over $1.5$ in the $L^1$ norm (for the same reason as in Section \ref{sec:advection}).
+
+    Viscosity is what keeps a real shock from being an actual jump (it becomes a thin layer of width proportional to $\nu$) , and in Navier-Stokes at high Reynolds number the same steepening produces the thin shear layers we will see in Sections \ref{sec:spectral} and \ref{sec:projection}.
+\end{mypar}
+
+\subsection{Weak Solutions and the Rankine-Hugoniot Condition}
+
+\begin{mypar}
+    Once there is a jump , $u_x$ does not exist , but the integral form of the conservation law still makes sense. Applying it to a small box around a shock moving at speed $s$ , with $u_L$ on the left and $u_R$ on the right , gives the \textit{Rankine-Hugoniot condition}
+    \[
+        s = \frac{F(u_L) - F(u_R)}{u_L - u_R} = \frac{u_L^2 / 2 - u_R^2 / 2}{u_L - u_R} = \frac{u_L + u_R}{2}
+    \]
+    A conservative finite-volume scheme gets this speed right automatically , because it conserves $\sum_i u_i$ and the shock speed is just a statement about conservation. A non-conservative scheme (for example upwind applied to $u \, u_x$ directly) can converge to a shock moving at the \textit{wrong} speed , which is a good reason to always discretize the conservation form. The test \code{shock moves at the Rankine-Hugoniot speed} starts a jump from $u_L = 1$ to $u_R = 0$ at $x = 0.5$ , runs to $t = 0.3$ and checks that the shock is at $x = 0.65$ to within three cells , for both fluxes below , with and without a limiter.
+
+    There is one more subtlety. When $u_L < u_R$ the integral form also allows a jump moving at speed $(u_L + u_R)/2$ , an ``expansion shock'' , but that is not what nature does: the fluid spreads out into a smooth \textit{rarefaction fan} $u = (x - x_0) / t$. The physically correct solution is picked out by an \textit{entropy condition} (characteristics must run \textit{into} a shock , not out of it). A good numerical flux has to respect it.
+\end{mypar}
+
+\subsection{The Godunov Flux}
+
+\begin{mypar}
+    Godunov's idea\cite{godunov1959} is to treat each face as a little \textit{Riemann problem}: a single jump from the left state $u_L$ to the right state $u_R$ , which we can solve exactly , and take the flux of the exact solution right at the face. For Burgers' equation there are only a few cases:
+    \begin{itemize}
+        \item $u_L > u_R$: a shock with speed $s = (u_L + u_R) / 2$. If $s > 0$ the face sees $u_L$ , otherwise $u_R$.
+        \item $u_L \le u_R$: a rarefaction fan. If the whole fan moves right ($u_L > 0$) the face sees $u_L$; if it moves left ($u_R < 0$) it sees $u_R$; and if it straddles the face ($u_L < 0 < u_R$ , a \textit{transonic} fan) the face sits inside the fan , where $u = 0$ , so the flux is $0$.
+    \end{itemize}
+    That last case is easy to forget , and forgetting it produces exactly the unphysical expansion shock. The test \code{transonic rarefaction opens into a fan} starts from $u_L = -1$ , $u_R = 1$ and checks the computed solution against the fan $u = (x - 0.5)/t$.
+
+    With $u_L$ and $u_R$ taken from MUSCL reconstruction and SSP-RK3 in time (exactly as in Section \ref{sec:advection}) , this gives a high-resolution shock-capturing scheme , the same building blocks used in compressible-flow codes.
+\end{mypar}
+
+\subsection{The Rusanov (Local Lax-Friedrichs) Flux}
+
+\begin{mypar}
+    For systems of equations (like the Euler equations of gas dynamics) the exact Riemann solution is expensive , so cheaper approximate fluxes are used. The simplest is the Rusanov flux ,
+    \[
+        F_{i+1/2} = \frac{F(u_L) + F(u_R)}{2} - \frac{a_{\max}}{2} (u_R - u_L) , \qquad a_{\max} = \max(|u_L|, |u_R|)
+    \]
+    the average flux plus just enough numerical diffusion to make it stable , based on the fastest local wave speed. It is more diffusive than Godunov (shocks are smeared over a few more cells) but it needs no case analysis at all. Both fluxes are \textit{consistent} , $F(u, u) = u^2 / 2$ , which the first test checks.
+
+    The time step now changes from step to step , since the wave speed is $u$ itself: \code{burgers\_stable\_dt} picks $\dt = C \dx / \max_i |u_i|$ with a Courant number $C = 0.4$.
+\end{mypar}
+
+\begin{gpubox}
+    Same story as linear advection: one thread per face for the fluxes , one per cell for the update , and the Godunov flux's branches cause some warp divergence near shocks. The new thing is the \textit{adaptive time step}: $\max_i |u_i|$ is a \textit{reduction} over the whole grid. On a CPU it is a loop with a running maximum (OpenMP's \code{reduction(max:...)} splits it over threads and combines a handful of partial results). On a GPU it is a tree reduction in shared memory , and the result has to be copied back to the host before the next step can be launched , which forces a synchronization. In GPU codes such global reductions (time steps , residual norms , dot products) are often what stops a solver from running entirely asynchronously , and they show up again in every iterative solver in the next section.
+\end{gpubox}

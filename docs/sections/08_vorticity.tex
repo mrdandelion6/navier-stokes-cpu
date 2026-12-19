@@ -1,0 +1,79 @@
+\section{Vorticity-Streamfunction Formulation}
+\label{sec:vorticity}
+
+\begin{mypar}
+    In 2D there is a neat way to get rid of the pressure entirely: take the curl of the momentum equation. This section solves the same lid-driven cavity as Section \ref{sec:projection} that way , which gives an independent check on both codes. Code: \code{VorticityCavity2D} in \code{src/cavity.cpp} , run with \code{./cavity method=vorticity}.
+\end{mypar}
+
+\subsection{Vorticity and the Streamfunction}
+
+\begin{mypar}
+    In 2D the vorticity $\nabla \times \vu$ has only one component , the scalar
+    \[
+        \omega = \pd{v}{x} - \pd{u}{y}
+    \]
+    which measures the local rate of rotation (twice the angular velocity of a tiny paddle wheel in the flow). Taking the curl of equation \eqref{eq:momentum} kills the pressure gradient , since the curl of a gradient is zero , and in 2D the stretching term $(\omega \cdot \nabla) \vu$ that complicates 3D turbulence vanishes too. What is left is a simple advection-diffusion equation:
+    \begin{equation}
+        \pd{\omega}{t} + u \pd{\omega}{x} + v \pd{\omega}{y} = \nu \nabla^2 \omega \label{eq:vorticity}
+    \end{equation}
+    Vorticity is carried by the flow and diffuses , exactly like the dye in Section \ref{sec:advection} and the heat in Section \ref{sec:diffusion}.
+
+    For incompressibility , we write the velocity in terms of a \textit{streamfunction} $\psi$:
+    \[
+        u = \pd{\psi}{y} , \qquad v = -\pd{\psi}{x}
+    \]
+    Then $\nabla \cdot \vu = \psi_{yx} - \psi_{xy} = 0$ automatically , for any $\psi$. The contour lines of $\psi$ are the streamlines of the flow , and the difference in $\psi$ between two streamlines is the flow rate between them. Substituting into the definition of $\omega$ gives
+    \begin{equation}
+        \nabla^2 \psi = -\omega \label{eq:streampoisson}
+    \end{equation}
+    So the unknowns are two scalars instead of three ($u$ , $v$ , $p$) , incompressibility is exact by construction , and there is still a Poisson equation to solve , now for $\psi$ instead of $p$.
+\end{mypar}
+
+\subsection{The Algorithm}
+
+\begin{mypar}
+    Both $\omega$ and $\psi$ live on the nodes $(i h, j h)$ , $i, j = 0, \ldots, n$ , with the walls on the outermost nodes. Each time step:
+    \begin{enumerate}
+        \item \textbf{Wall vorticity} from the current $\psi$ (Thom's formula , below).
+        \item \textbf{Vorticity transport}: advance equation \eqref{eq:vorticity} at the interior nodes with forward Euler and central differences , with $u$ and $v$ from central differences of $\psi$.
+        \item \textbf{Streamfunction}: solve $\nabla_h^2 \psi = -\omega$ at the interior nodes , with $\psi = 0$ on all walls (the walls are one streamline , since no fluid crosses them). This is the \code{DirichletNode} boundary type from Section \ref{sec:poisson}; the code uses SOR by default , warm-started from the last step.
+    \end{enumerate}
+    The explicit time step has to satisfy the stability limits of forward Euler with central differences for advection-diffusion , $\dt \le h^2 / (4 \nu)$ and $\dt \le 2 \nu / |\vu|^2_{\max}$.
+\end{mypar}
+
+\subsection{Thom's Formula: Vorticity on the Wall}
+
+\begin{mypar}
+    The weak point of this formulation is the boundary. We know two things about $\psi$ at a wall ($\psi = 0$ , and $\partial \psi / \partial n$ equals the tangential wall velocity) but nothing about $\omega$ there , and equation \eqref{eq:vorticity} needs a value. Vorticity is \textit{created} at no-slip walls , so getting this right matters.
+
+    Thom's trick\cite{thom1933}: Taylor-expand $\psi$ from a wall node one step inwards. On the bottom wall ($y = 0$ , velocity $0$) , $\psi = 0$ and $\psi_y = u = 0$ , and along the wall $\psi_{xx} = 0$ , so $\omega = -\psi_{yy}$. Then
+    \[
+        \psi_{i,1} = \psi_{i,0} + h \, \psi_y + \frac{h^2}{2} \psi_{yy} + O(h^3) = -\frac{h^2}{2} \omega_{i,0} + O(h^3) \quad \implies \quad \omega_{i,0} = -\frac{2 \psi_{i,1}}{h^2}
+    \]
+    On the lid , where $\psi_y = U$ and the inward direction is $-y$ , the same calculation gives
+    \[
+        \omega_{i,n} = -\frac{2 \psi_{i,n-1}}{h^2} - \frac{2 U}{h}
+    \]
+    This is only first order accurate at the wall itself , but it is known to give second-order results in the interior.
+\end{mypar}
+
+\subsection{Results}
+
+\begin{mypar}
+    On $n = 48$ the test \code{vorticity-streamfunction matches Ghia et al.} gets a maximum difference of $0.0035$ from Ghia's tables , and \code{./cavity method=vorticity n=64} gets $0.0059$ after about $5\,900$ steps. The test \code{both formulations agree with each other} runs both solvers at $n = 32$ and checks that their centreline velocities agree to within $0.04$. Two codes that share no discretization and no boundary treatment agreeing with each other and with a published reference is much stronger evidence than any one of them on its own.
+\end{mypar}
+
+\subsection{Why Not Use It Everywhere?}
+
+\begin{mypar}
+    \begin{itemize}
+        \item \textbf{It does not extend nicely to 3D}. In 3D the vorticity is a vector , the streamfunction becomes a vector potential with awkward boundary conditions , and the vortex stretching term returns. You end up with six unknowns instead of four.
+        \item \textbf{Pressure is not computed}. If you need it (for forces on a body) , you have to solve another Poisson equation afterwards.
+        \item \textbf{Boundary conditions are awkward} for anything beyond simple walls (inflow , outflow , moving or curved bodies).
+    \end{itemize}
+    But for 2D problems , especially in periodic domains , vorticity is the natural variable. The spectral solver of Section \ref{sec:spectral} uses it too.
+\end{mypar}
+
+\begin{gpubox}
+    The transport step is a stencil (one thread per node on a GPU , a parallel loop on the CPU) , and the streamfunction solve is a Poisson problem , with all the trade-offs of Section \ref{sec:poisson}. So structurally it behaves like the projection method , but with half the memory traffic: two scalar fields instead of three , with no staggering , which suits GPU memory layouts. The wall vorticity update touches only $O(n)$ boundary nodes , which is a tiny , badly-occupied kernel on a GPU and free on a CPU. That pattern (cheap , serial-looking boundary work) is common in CFD , and it is one reason why GPU codes sometimes spend a surprising fraction of their time on boundaries.
+\end{gpubox}

@@ -1,0 +1,73 @@
+\section{CPUs vs. GPUs: Putting It Together}
+\label{sec:cpugpu}
+
+\begin{mypar}
+    Every section ended with a short comparison. This one collects the ideas behind them , so that you can predict for a new method how it will behave on each kind of hardware.
+\end{mypar}
+
+\subsection{Two Different Machines}
+
+\begin{mypar}
+    A modern CPU has a few to a few dozen \textit{cores}. Each one is very fast on its own: it runs at a high clock speed , executes several instructions per cycle , predicts branches , reorders instructions , and has large caches (tens of MB in total) that hide the latency of main memory. Each core also has SIMD units that apply one instruction to 4 or 8 doubles at once. A CPU is built to make \textit{one thread} run as fast as possible , and to run a modest number of them side by side.
+
+    A GPU has thousands of much simpler cores , grouped into warps of 32 threads that execute the same instruction together. It has small caches per thread and hides memory latency in a different way: when one warp waits for memory , the scheduler switches to another warp that is ready. So a GPU needs \textit{tens of thousands} of independent threads in flight to be efficient , and it has several times the memory bandwidth of a CPU (on the order of 1 to 3 TB/s compared to around 100 GB/s on a desktop CPU).
+
+    That gives a simple rule of thumb: \textbf{a GPU wins when there is a huge amount of independent , uniform work , and loses when work is sequential , small , branchy , or needs global synchronization}.
+\end{mypar}
+
+\subsection{Arithmetic Intensity}
+
+\begin{mypar}
+    Almost every method in these notes does only a few floating-point operations per number it loads from memory. The 5-point Laplacian does about 6 flops per 8-byte value; an LBM node about 200 flops per 144 bytes. This ratio (flops per byte) is the \textit{arithmetic intensity}. Both kinds of hardware can do far more arithmetic than their memory can feed , so for low-intensity methods , the speed is set by \textit{memory bandwidth} , not by flops. This is the \textit{roofline model} , and it explains most of the CPU/GPU difference in CFD: a GPU is often about as many times faster as its memory is faster , not as many times as it has more cores.
+
+    It also tells us how to optimize on a CPU: improve memory access , not arithmetic. Loop in memory order ($i$ innermost , which is why \code{Field2D} stores $i$ fastest) , avoid extra passes over the data , and keep the working set in cache when possible (as multigrid's coarse levels naturally do).
+\end{mypar}
+
+\subsection{The Methods Side by Side}
+
+\begin{mypar}
+    \begin{center}
+    \small
+    \begin{tabular}{p{3.3cm}p{4.1cm}p{5.1cm}}
+        \toprule
+        Method & Parallel pattern & What limits it \\
+        \midrule
+        Explicit stencils (FTCS , upwind , MUSCL) & independent per cell & memory bandwidth; on GPUs , branches in limiters \\
+        Thomas algorithm & sequential & latency; GPUs need cyclic reduction or many systems \\
+        Jacobi & independent per cell & slow convergence: $O(n^2)$ sweeps \\
+        Gauss-Seidel , SOR & sequential , or red-black colours & strided access for colours \\
+        Conjugate gradients & stencil + global dot products & reductions: synchronization on GPUs \\
+        Multigrid & stencils on shrinking grids & tiny coarse grids: idle GPU , launch overhead \\
+        Semi-Lagrangian advection & independent , scattered reads & memory latency; GPUs use texture hardware \\
+        FFT / pseudo-spectral & global butterflies , transposes & memory traffic and all-to-all exchanges \\
+        Lattice Boltzmann & local collide + stream to neighbours & memory bandwidth only \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+
+    A few conclusions stand out.
+    \begin{itemize}
+        \item \textbf{The algorithm matters more than the hardware.} At $n = 128$ , multigrid on 4 CPU threads beats Jacobi on the same CPU by a factor of about $650$. No GPU is 650 times faster than a CPU. A GPU running a fixed 30 Jacobi sweeps is fast , but it does not solve the pressure equation (Section \ref{sec:stablefluids}).
+        \item \textbf{Methods that look worse can be better on a GPU} , because they parallelize: Jacobi over Gauss-Seidel , cyclic reduction over Thomas , LBM over projection methods. On a CPU the reverse choices are often fine.
+        \item \textbf{Correctness rules are the same , but GPUs punish mistakes harder.} A data race in a CPU loop with OpenMP is a bug too , but sequential code never has one , while on a GPU every kernel is massively parallel from the first line. Testing that results do not depend on the number of threads is a cheap check on both.
+    \end{itemize}
+\end{mypar}
+
+\subsection{How the CPU Code Is Parallelized}
+
+\begin{mypar}
+    The repository uses OpenMP , the standard way to share a loop across CPU cores. Every hot loop has a directive in front of it , written through a macro so the code still compiles without OpenMP:
+    \begin{lstlisting}
+NSCPU_OMP(omp parallel for)
+for (int j = 0; j < ny; ++j) {      // rows split among threads
+    for (int i = 0; i < nx; ++i) {  // each thread sweeps its rows in order
+        out(i, j) = ...;
+    }
+}
+    \end{lstlisting}
+    Each thread gets a contiguous block of rows , so it streams through memory in order and the inner loop can be vectorized. Reductions (sums , maxima , dot products) use OpenMP's \code{reduction} clause. The number of threads is set with \code{OMP\_NUM\_THREADS} or \code{nscpu::set\_threads}.
+
+    Compared with CUDA there is much less to manage: no separate device memory , no copies between host and device , no kernel launch configuration , no block sizes. The same arrays are visible to all threads , and a parallel loop is one line. The price is that a CPU has far fewer threads , so the speed of each one matters , and the methods should be the ones with the best convergence (multigrid , CG) rather than the most parallelism.
+
+    Two other differences from my CUDA code: everything here is in \textit{double} precision (the CUDA code used \code{float} , which is about twice as fast on GPUs and in many cases good enough for graphics but not for convergence studies , where errors of $10^{-8}$ need to be resolved) , and every iterative solver checks its residual and stops at a tolerance instead of running a fixed number of sweeps.
+\end{mypar}

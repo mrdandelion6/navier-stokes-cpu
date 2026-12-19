@@ -1,0 +1,90 @@
+\section{Discretization Basics}
+\label{sec:discretization}
+
+\begin{mypar}
+    A computer cannot store a function $u(x)$; it can only store finitely many numbers. \textit{Discretization} is the choice of which numbers to store and how to turn the derivatives in a PDE into arithmetic on them. This section collects the handful of ideas that every later section relies on.
+\end{mypar}
+
+\subsection{Grids: Nodes , Cells and Faces}
+
+\begin{mypar}
+    We split an interval $[0, L]$ into $N$ pieces of width $\dx = L / N$. There are two natural places to store values:
+    \begin{itemize}
+        \item at the \textit{nodes} $x_i = i \dx$ for $i = 0, \ldots, N$ (the ends of the pieces). We write $u_i \approx u(x_i)$. The heat equation code and the vorticity-streamfunction solver use nodes.
+        \item at the \textit{cell centres} $x_i = (i + \tfrac{1}{2}) \dx$ for $i = 0, \ldots, N - 1$ , where $u_i$ is best thought of as the \textit{average} of $u$ over cell $i$. The cell edges are called \textit{faces} , at $x_{i + 1/2} = (i + 1) \dx$. The finite-volume codes (advection , Burgers , the Poisson solvers , the projection method) use cells.
+    \end{itemize}
+    In 2D and 3D the same choice is made in every direction , and a field like $u(x, y)$ becomes a 2D array $u_{i,j}$. In the code this is \code{Field2D} (\code{include/nscpu/field.hpp}) , which stores $u_{i,j}$ at position $i + n_x j$ of one long array , so that $i$ is the fast index. Looping with $j$ outside and $i$ inside then walks through memory in order , which matters a lot on a CPU (Section \ref{sec:cpugpu}).
+
+    \begin{center}
+        \begin{tikzpicture}[scale=1.1]
+            \draw[thick] (0,0) -- (8,0);
+            \foreach \x in {0,2,4,6,8} {
+                \draw[thick] (\x,-0.15) -- (\x,0.15);
+            }
+            \foreach \x/\l in {0/0,2/1,4/2,6/3,8/4} {
+                \fill (\x,0) circle (2.2pt);
+                \node[below] at (\x,-0.2) {\small node $\l$};
+            }
+            \foreach \x/\l in {1/0,3/1,5/2,7/3} {
+                \draw[blue, thick] (\x,0) circle (3pt);
+                \node[above, blue] at (\x,0.2) {\small cell $\l$};
+            }
+            \draw[<->] (2,-0.9) -- (4,-0.9) node[midway, below] {$\dx$};
+        \end{tikzpicture}
+        \captionof{figure}{Nodes (black) and cell centres (blue) on the same 1D grid with $N = 4$.}
+    \end{center}
+\end{mypar}
+
+\subsection{Finite Differences from Taylor Series}
+
+\begin{mypar}
+    Every derivative formula we use comes from the Taylor expansion
+    \[
+        u(x \pm \dx) = u \pm \dx \, u' + \frac{\dx^2}{2} u'' \pm \frac{\dx^3}{6} u''' + \frac{\dx^4}{24} u'''' \pm \cdots
+    \]
+    where everything on the right is evaluated at $x$. Rearranging and combining the $+$ and $-$ versions gives the three formulas that appear over and over:
+    \begin{align*}
+        \frac{u_{i+1} - u_i}{\dx} &= u' + \frac{\dx}{2} u'' + O(\dx^2) && \text{(forward difference)} \\
+        \frac{u_{i+1} - u_{i-1}}{2 \dx} &= u' + \frac{\dx^2}{6} u''' + O(\dx^4) && \text{(central difference)} \\
+        \frac{u_{i+1} - 2 u_i + u_{i-1}}{\dx^2} &= u'' + \frac{\dx^2}{12} u'''' + O(\dx^4) && \text{(second difference)}
+    \end{align*}
+    The leftover terms on the right are the \textit{truncation error}: what we throw away when we replace the derivative with the formula. The forward difference is \textit{first-order accurate} (its error is proportional to $\dx$) , while the central and second differences are \textit{second-order accurate} (error proportional to $\dx^2$). Halving $\dx$ halves a first-order error but quarters a second-order one.
+
+    In 2D , adding the second differences in $x$ and $y$ gives the famous \textit{5-point Laplacian}
+    \begin{equation}
+        (\nabla^2_h u)_{i,j} = \frac{u_{i+1,j} + u_{i-1,j} + u_{i,j+1} + u_{i,j-1} - 4 u_{i,j}}{h^2} \label{eq:fivepoint}
+    \end{equation}
+    on a grid with $\dx = \dy = h$. It is second-order accurate , and it shows up in the diffusion step , the vorticity equation and every Poisson solver in the repository.
+\end{mypar}
+
+\subsection{Measuring the Order of Accuracy}
+
+\begin{mypar}
+    If a method is $p$-th order , its error behaves like $E(h) \approx C h^p$ for small $h$. Running the same problem on grids $h$ and $h/2$ and dividing gives
+    \[
+        \frac{E(h)}{E(h/2)} \approx 2^p \quad \implies \quad p \approx \log_2 \frac{E(h)}{E(h/2)}
+    \]
+    This \textit{observed order} is the single most useful test of a numerical code. If the theory says second order and the code shows $1.0$ , there is a bug (or a boundary condition that is only first order). Almost every test in \code{tests/} computes it with the helper \code{observed\_order} and checks it against the theory. To do this you need a problem with a known exact solution; when the physics does not give one , we can make one up (the \textit{method of manufactured solutions}): choose any smooth $u$ , compute what the right-hand side $f$ must be , and check that the solver gets $u$ back.
+\end{mypar}
+
+\subsection{Consistency , Stability and Convergence}
+
+\begin{mypar}
+    A scheme for a time-dependent problem can go wrong in two ways. It can approximate the wrong equation , or it can approximate the right equation but amplify small errors until they swamp the solution. The vocabulary for this is:
+    \begin{itemize}
+        \item \textbf{Consistent}: the truncation error goes to zero as $\dx, \dt \to 0$.
+        \item \textbf{Stable}: errors (round-off , or the truncation error from earlier steps) stay bounded as we take more and more steps.
+        \item \textbf{Convergent}: the numerical solution approaches the exact one as $\dx, \dt \to 0$.
+    \end{itemize}
+    The \textit{Lax equivalence theorem} says that for a consistent linear scheme , stability is exactly what is needed for convergence. Consistency is usually easy to check with Taylor series , so in practice the hard question is always stability.
+\end{mypar}
+
+\subsection{Von Neumann Stability Analysis}
+
+\begin{mypar}
+    For linear equations with constant coefficients on a periodic grid , stability can be checked one Fourier mode at a time. Put $u_j^n = G^n e^{i j \theta}$ (with $\theta = k \dx$ the phase change per cell , and $i = \sqrt{-1}$) into the scheme. Because the scheme is linear and the same at every point , each mode just gets multiplied by a complex number $G(\theta)$ every step , called the \textit{amplification factor}. The scheme is stable if
+    \[
+        |G(\theta)| \le 1 \quad \text{for every } \theta \in [-\pi, \pi]
+    \]
+    since otherwise some mode grows like $|G|^n$ without bound. We will use this in the next three sections to find the time step limits of every explicit scheme. The highest-frequency mode $\theta = \pi$ (the ``checkerboard'' $u_j = (-1)^j$) is very often the one that goes unstable first , and it will also come back to haunt us in the iterative Poisson solvers and on collocated grids.
+\end{mypar}

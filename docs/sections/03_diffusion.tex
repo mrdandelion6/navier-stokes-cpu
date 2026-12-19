@@ -1,0 +1,91 @@
+\section{Diffusion: the Heat Equation}
+\label{sec:diffusion}
+
+\begin{mypar}
+    The viscous term of Navier-Stokes , taken on its own in 1D , is the heat equation
+    \[
+        \pd{u}{t} = \alpha \frac{\partial^2 u}{\partial x^2} , \qquad x \in [0, 1] , \qquad u(0, t) = u_L , \; u(1, t) = u_R
+    \]
+    with diffusivity $\alpha$ (the viscosity $\nu$ for momentum). We store $u$ at the nodes $x_i = i \dx$ , $i = 0, \ldots, N$ , and keep the two boundary values fixed. Replacing $u_{xx}$ by the second difference turns the PDE into $N - 1$ coupled ODEs ,
+    \[
+        \frac{d u_i}{dt} = \frac{\alpha}{\dx^2} \left( u_{i+1} - 2 u_i + u_{i-1} \right)
+    \]
+    and the only question left is how to step these forward in time. Each choice gives a different scheme. Code: \code{src/heat1d.cpp} , tests: \code{tests/test\_heat1d.cpp}.
+
+    A useful exact solution: $u(x, 0) = \sin(\pi x)$ with zero boundary values decays as $u(x, t) = e^{-\alpha \pi^2 t} \sin(\pi x)$. All the heat equation tests compare against it.
+
+    Every scheme below depends on $\dt$ and $\dx$ only through the \textit{diffusion number}
+    \[
+        r = \frac{\alpha \dt}{\dx^2}
+    \]
+\end{mypar}
+
+\subsection{FTCS: Forward Euler (Explicit)}
+
+\begin{mypar}
+    The simplest choice is the forward Euler method in time with central differences in space (``Forward Time , Centred Space''):
+    \[
+        u_i^{n+1} = u_i^n + r \left( u_{i+1}^n - 2 u_i^n + u_{i-1}^n \right)
+    \]
+    Every new value is computed directly from old ones , so this is \textit{explicit}: one cheap loop per step. It is first order in time and second order in space.
+
+    \begin{thm}[Claim 1.]{FTCS is stable if and only if $r \le 1/2$.}
+        Substituting $u_j^n = G^n e^{i j \theta}$ gives
+        \[
+            G = 1 + r \left( e^{i \theta} - 2 + e^{-i \theta} \right) = 1 - 2r (1 - \cos \theta) = 1 - 4 r \sin^2 (\theta / 2)
+        \]
+        $G$ is real and at most $1$. The smallest value is at the checkerboard mode $\theta = \pi$ , where $G = 1 - 4r$. We need $1 - 4r \ge -1$ , i.e. $r \le 1/2$.
+    \end{thm}
+
+    So the time step must satisfy $\dt \le \dx^2 / (2 \alpha)$. This is a very harsh limit: halving $\dx$ for more accuracy forces four times as many steps. When $r > 1/2$ the checkerboard mode is multiplied by $1 - 4r < -1$ every step , so it flips sign and grows. The test \code{FTCS blows up above the stability limit} runs with $r = 0.6$ , seeds the checkerboard mode at the $10^{-10}$ level , and watches it grow past $10^3$ in 400 steps. In a real computation round-off error seeds it for you.
+\end{mypar}
+
+\subsection{BTCS: Backward Euler (Implicit)}
+
+\begin{mypar}
+    Evaluating the right-hand side at the \textit{new} time level instead gives
+    \[
+        u_i^{n+1} - r \left( u_{i+1}^{n+1} - 2 u_i^{n+1} + u_{i-1}^{n+1} \right) = u_i^n
+    \]
+    Now the unknowns $u^{n+1}$ appear on both sides and are coupled to their neighbours , so every step needs the solution of a linear system. That is what \textit{implicit} means. In return the amplification factor is
+    \[
+        G = \frac{1}{1 + 4r \sin^2 (\theta / 2)}
+    \]
+    which lies in $(0, 1]$ for every $r > 0$: BTCS is \textit{unconditionally stable}. The test runs it at $r = 100$ without trouble. It is still only first order in time , and the test checks that too: on a fine grid , halving $\dt$ halves the error (observed order $1.0$).
+\end{mypar}
+
+\subsection{Crank-Nicolson}
+
+\begin{mypar}
+    Averaging the two (the trapezoidal rule) gives the scheme of Crank and Nicolson\cite{cranknicolson1947}:
+    \[
+        u_i^{n+1} - \frac{r}{2} \left( u_{i+1}^{n+1} - 2 u_i^{n+1} + u_{i-1}^{n+1} \right) = u_i^n + \frac{r}{2} \left( u_{i+1}^n - 2 u_i^n + u_{i-1}^n \right)
+    \]
+    with
+    \[
+        G = \frac{1 - 2r \sin^2(\theta/2)}{1 + 2r \sin^2(\theta/2)}
+    \]
+    Again $|G| \le 1$ for every $r$ , and now the scheme is second order in time as well as in space , so we can take $\dt$ proportional to $\dx$ and still converge at second order (the test measures $2.0$). One catch: as $r \to \infty$ , $G(\pi) \to -1$. The checkerboard mode is not amplified , but it is barely damped either , and it flips sign every step. With rough initial data and a large $r$ , Crank-Nicolson shows slowly decaying wiggles where BTCS would just smear them out. The program \code{apps/schemes1d.cpp} writes \code{heat\_schemes.csv} , which shows this at $r = 2$ , along with FTCS going unstable at the same step.
+\end{mypar}
+
+\subsection{Solving the Tridiagonal System: the Thomas Algorithm}
+
+\begin{mypar}
+    Both implicit schemes need the solution of a system of the form
+    \[
+        a_i x_{i-1} + b_i x_i + c_i x_{i+1} = d_i , \qquad i = 0, \ldots, n - 1
+    \]
+    whose matrix only has three non-zero diagonals. Gaussian elimination on such a matrix creates no new non-zeros , and it reduces to two short loops (\code{src/tridiagonal.cpp}):
+    \begin{enumerate}
+        \item \textbf{Forward sweep}: eliminate $a_i$ using the row above ,
+        \[
+            c'_i = \frac{c_i}{b_i - a_i c'_{i-1}} , \qquad d'_i = \frac{d_i - a_i d'_{i-1}}{b_i - a_i c'_{i-1}}
+        \]
+        \item \textbf{Back substitution}: $x_{n-1} = d'_{n-1}$ and $x_i = d'_i - c'_i x_{i+1}$.
+    \end{enumerate}
+    This costs $O(n)$ operations , the same as one explicit step. No pivoting is needed when the matrix is diagonally dominant ($|b_i| \ge |a_i| + |c_i|$) , which is true for both BTCS ($1 + 2r$ against $r + r$) and Crank-Nicolson. So in 1D , implicit diffusion costs essentially nothing extra , and its unconditional stability comes for free. In 2D and 3D that is no longer true: the matrix has five or seven diagonals and Gaussian elimination fills it in. We then need the iterative solvers of Section \ref{sec:poisson}.
+\end{mypar}
+
+\begin{gpubox}
+    Explicit FTCS is the perfect GPU kernel: every node is updated independently from old values , one thread per node , no synchronization. The Thomas algorithm is the opposite: $x_i$ needs $x_{i+1}$ , so it is a strictly sequential chain of $n$ steps that cannot be split across threads. On a CPU this does not matter , because one core runs the loop at full speed and the data sits in cache. On a GPU one sequential solve would waste the whole device , so GPU codes either solve thousands of independent tridiagonal systems at once (one per thread , as in ADI methods) , or switch to \textit{cyclic reduction} , which does more total work but in $O(\log n)$ parallel stages. This is the first instance of a pattern we will see repeatedly: \textbf{the best algorithm depends on the hardware} , and the GPU often prefers a method that does more arithmetic if it parallelizes better.
+\end{gpubox}

@@ -1,0 +1,81 @@
+\section{Using the Code}
+\label{sec:code}
+
+\subsection{Building and Testing}
+
+\begin{mypar}
+    You need a C++17 compiler and CMake 3.16 or newer. OpenMP is optional (it is used if the compiler supports it).
+    \begin{lstlisting}[language=bash]
+cmake -S . -B build                 # Release build, OpenMP on
+cmake --build build -j
+cd build && ctest --output-on-failure
+    \end{lstlisting}
+    The options are \code{-DNSCPU\_OPENMP=OFF} (a serial build: every test must still pass) , \code{-DNSCPU\_TESTS=OFF} and \code{-DNSCPU\_APPS=OFF}. The whole test suite takes about 20 seconds on 4 threads , most of it in the cavity tests. Each test program can also be run on its own (\code{./test\_poisson}) , and prints one line per test case plus any measured numbers (orders of accuracy , errors against Ghia).
+
+    The tests use a tiny framework in \code{tests/test.hpp} (no dependencies): \code{TEST\_CASE} , \code{CHECK} , \code{CHECK\_NEAR} , \code{CHECK\_LT} , and \code{observed\_order(e1, e2)} for the convergence checks of Section \ref{sec:discretization}.
+\end{mypar}
+
+\subsection{The Example Programs}
+
+\begin{mypar}
+    All programs take \code{key=value} arguments and write their output to \code{out=DIR} (default: the current folder). Images are PPM files (any image viewer opens them) , profiles are CSV , and 2D/3D fields are legacy VTK files that ParaView reads.
+
+    \begin{center}
+    \small
+    \begin{tabular}{p{5.6cm}p{7.6cm}}
+        \toprule
+        Command & What it does \\
+        \midrule
+        \code{./schemes1d} & square wave advection with all schemes , a Burgers shock , and the heat schemes at $r = 2$ (Sections \ref{sec:diffusion} to \ref{sec:burgers}) \\
+        \code{./solvers\_bench sizes=32,64,128} & the Poisson solver comparison of Section \ref{sec:poisson} \\
+        \code{./cavity n=64 solver=multigrid} & projection method cavity , compared with Ghia \\
+        \code{./cavity method=vorticity n=64} & vorticity-streamfunction cavity \\
+        \code{./stable\_fluids n=48 steps=100} & the 3D CUDA port; \code{relax=rbgs} and \code{pressure\_iters=N} change the solver \\
+        \code{./spectral n=256 t=8} & double shear layer with the pseudo-spectral solver \\
+        \code{./lbm case=cavity n=96} & lattice Boltzmann cavity , compared with Ghia \\
+        \code{./lbm case=poiseuille} & lattice Boltzmann channel flow \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+\end{mypar}
+
+\subsection{Where Everything Is}
+
+\begin{mypar}
+    \begin{center}
+    \small
+    \begin{tabular}{p{5.6cm}p{7.6cm}}
+        \toprule
+        File & Contents \\
+        \midrule
+        \code{include/nscpu/field.hpp} & \code{Field2D} , \code{Field3D} , parallel reductions \\
+        \code{include/nscpu/config.hpp} & the \code{NSCPU\_OMP} macro , thread control \\
+        \code{src/tridiagonal.cpp} & Thomas algorithm (Section \ref{sec:diffusion}) \\
+        \code{src/heat1d.cpp} & FTCS , BTCS , Crank-Nicolson (Section \ref{sec:diffusion}) \\
+        \code{include/nscpu/limiters.hpp} & slope limiters (Section \ref{sec:advection}) \\
+        \code{src/advection1d.cpp} & upwind , Lax-Friedrichs , Lax-Wendroff , MUSCL + SSP-RK3 (Section \ref{sec:advection}) \\
+        \code{src/burgers1d.cpp} & Godunov and Rusanov fluxes (Section \ref{sec:burgers}) \\
+        \code{src/poisson.cpp} & Jacobi , Gauss-Seidel , SOR , CG , multigrid (Section \ref{sec:poisson}) \\
+        \code{src/cavity.cpp} & projection on the MAC grid , vorticity-streamfunction , Ghia's data (Sections \ref{sec:projection} and \ref{sec:vorticity}) \\
+        \code{src/stable\_fluids3d.cpp} & the CUDA port (Section \ref{sec:stablefluids}) \\
+        \code{src/fft.cpp} , \code{src/spectral2d.cpp} & FFT and pseudo-spectral solver (Section \ref{sec:spectral}) \\
+        \code{src/lbm2d.cpp} & D2Q9 lattice Boltzmann (Section \ref{sec:lbm}) \\
+        \code{src/io.cpp} & CSV , PPM and VTK output \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+\end{mypar}
+
+\subsection{Suggested Exercises}
+
+\begin{mypar}
+    These are the natural next steps , roughly in order of difficulty , if you want to learn by changing the code:
+    \begin{enumerate}
+        \item Replace the fixed sweeps in \code{StableFluids3D::project} with a call to the multigrid solver (extended to 3D) , and measure how the divergence table of Section \ref{sec:stablefluids} changes.
+        \item Run the projection cavity at $Re = 400$ and $Re = 1000$ (Ghia has tables for both). Find the cell Reynolds number at which central differences start to wiggle , and turn on \code{donor\_cell} to fix it.
+        \item Add a WENO5 reconstruction to \code{advection1d.cpp} and compare it with MUSCL on the square wave.
+        \item Add a second-order projection (Bell , Colella and Glaz\cite{bell1989}) with Adams-Bashforth for advection and Crank-Nicolson for diffusion , and check that the cavity converges at second order in time.
+        \item Write a 3D version of the LBM (D3Q19) and compare its speed per node with \code{StableFluids3D}.
+        \item Port one method back to CUDA , correctly this time , and measure the speed-up against this code. The LBM is the easiest , and multigrid the most instructive.
+    \end{enumerate}
+\end{mypar}

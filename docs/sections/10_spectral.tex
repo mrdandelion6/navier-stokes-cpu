@@ -1,0 +1,88 @@
+\section{The FFT and Pseudo-Spectral Methods}
+\label{sec:spectral}
+
+\begin{mypar}
+    In my paper I described spectral methods but only used finite volumes. Here is a complete pseudo-spectral solver for 2D incompressible flow in a periodic box , built on a hand-written FFT. Code: \code{src/fft.cpp} and \code{src/spectral2d.cpp} , tests: \code{tests/test\_fft.cpp} and \code{tests/test\_spectral2d.cpp} , program: \code{apps/spectral.cpp}.
+\end{mypar}
+
+\subsection{The Discrete Fourier Transform}
+
+\begin{mypar}
+    Take $n$ equally spaced samples $f_j = f(x_j)$ , $x_j = 2 \pi j / n$ , of a $2\pi$-periodic function. The discrete Fourier transform writes them as a sum of $n$ complex exponentials:
+    \[
+        \hat{f}_k = \sum_{j=0}^{n-1} f_j \, e^{-2 \pi i j k / n} , \qquad f_j = \frac{1}{n} \sum_{k} \hat{f}_k \, e^{i k x_j}
+    \]
+    with the wavenumbers $k$ taken as $0, 1, \ldots, n/2 - 1, -n/2, \ldots, -1$ (the function \code{wavenumber} does this). The point of switching to this representation is that \textit{derivatives become multiplication}: since $\frac{d}{dx} e^{ikx} = ik \, e^{ikx}$ ,
+    \[
+        \widehat{f'}_k = i k \hat{f}_k , \qquad \widehat{f''}_k = -k^2 \hat{f}_k
+    \]
+    and the result is \textit{exact} for any function that is a sum of the $n$ representable modes. The test \code{spectral derivative of sin(3x) is exact} gets $3 \cos 3x$ to round-off on 64 points. For smooth functions in general , the error falls faster than any power of $1/n$ (\textit{spectral accuracy}) , compared with $O(h^2)$ for our finite differences. Trefethen's little book\cite{trefethen2000} is a great introduction.
+
+    One subtlety: for even $n$ the mode $k = -n/2$ (the Nyquist mode) has no $+n/2$ partner , so its derivative would not be real. We set its derivative to zero , which is standard.
+\end{mypar}
+
+\subsection{The Fast Fourier Transform}
+
+\begin{mypar}
+    Computing $\hat{f}$ directly costs $n$ operations for each of $n$ outputs , $O(n^2)$ in total (the function \code{dft} does this , to test against). The Cooley-Tukey FFT\cite{cooley1965} gets it down to $O(n \log n)$ for $n$ a power of two. Split the sum into even and odd $j$:
+    \[
+        \hat{f}_k = \underbrace{\sum_{m=0}^{n/2-1} f_{2m} e^{-2\pi i m k / (n/2)}}_{E_k} + e^{-2\pi i k / n} \underbrace{\sum_{m=0}^{n/2-1} f_{2m+1} e^{-2\pi i m k / (n/2)}}_{O_k}
+    \]
+    $E$ and $O$ are DFTs of length $n/2$ , and both are periodic in $k$ with period $n/2$ , so
+    \[
+        \hat{f}_k = E_k + w^k O_k , \qquad \hat{f}_{k + n/2} = E_k - w^k O_k , \qquad w = e^{-2\pi i / n}
+    \]
+    Each level of this \textit{butterfly} costs $O(n)$ , and there are $\log_2 n$ levels. The code does it in place: first reorder the input by \textit{bit reversal} (the element at index $j$ goes to the index whose binary digits are those of $j$ reversed , which is the order the recursion ends up in) , then do the butterflies level by level. The tests compare it with the $O(n^2)$ DFT , check that the inverse undoes it , check Parseval's identity $\sum |f_j|^2 = \frac{1}{n} \sum |\hat{f}_k|^2$ , and check that $\cos(5x)$ lands in exactly the two bins $k = \pm 5$.
+
+    A 2D transform is just 1D transforms of every row and then every column (\code{fft2d}) , and the rows (and then columns) are independent , so OpenMP splits them over threads.
+\end{mypar}
+
+\subsection{The Vorticity Equation in Fourier Space}
+
+\begin{mypar}
+    We take the vorticity equation \eqref{eq:vorticity} from Section \ref{sec:vorticity} on the periodic box $[0, 2\pi)^2$. In Fourier space , the streamfunction equation $\nabla^2 \psi = -\omega$ becomes simply
+    \[
+        \hat{\psi}_{\mathbf{k}} = \frac{\hat{\omega}_{\mathbf{k}}}{|\mathbf{k}|^2} \qquad (\mathbf{k} \neq 0)
+    \]
+    That is the entire Poisson solve: one division per mode , no iterations at all. Compare that with Section \ref{sec:poisson}. The velocity follows as $\hat{u} = i k_y \hat{\psi}$ , $\hat{v} = -i k_x \hat{\psi}$ , which is divergence-free to round-off (the test checks the Taylor-Green velocity to $10^{-12}$).
+
+    The viscous term is also trivial , $-\nu |\mathbf{k}|^2 \hat{\omega}$. Only the advection term $\vu \cdot \nabla \omega$ is a problem: a product of two fields in physical space is a \textit{convolution} in Fourier space , which would cost $O(N^2)$. The \textit{pseudo-spectral} trick is to do each operation where it is cheap:
+    \begin{enumerate}
+        \item compute $\hat{u}$ , $\hat{v}$ , $\widehat{\omega_x} = i k_x \hat{\omega}$ and $\widehat{\omega_y} = i k_y \hat{\omega}$ in Fourier space;
+        \item inverse FFT all four to physical space;
+        \item form the product $N = -(u \, \omega_x + v \, \omega_y)$ point by point;
+        \item FFT $N$ back and add the viscous term.
+    \end{enumerate}
+    That is five 2D FFTs per evaluation , $O(N \log N)$ in total. Time stepping uses the classical fourth-order Runge-Kutta method (RK4) , four evaluations per step. The test \code{time stepping is fourth order} measures an order of $4$ , once $\dt$ is small enough to be in the asymptotic range (at $\dt = 0.04$ , close to the stability limit , the observed ``order'' is a meaningless $18$ , a good reminder to check convergence with time steps well inside the stable range).
+\end{mypar}
+
+\subsection{Aliasing and the Two-Thirds Rule}
+
+\begin{mypar}
+    Multiplying two fields that each contain wavenumbers up to $K$ produces wavenumbers up to $2K$. On a grid of $n$ points , anything above $n/2$ cannot be represented and gets folded back onto a lower wavenumber: $e^{i (n - m) x_j} = e^{-i m x_j}$ on the grid points. This is \textit{aliasing} , and in a nonlinear simulation it feeds spurious energy into the wrong modes until , typically , the computation blows up.
+
+    The standard fix is Orszag's \textit{two-thirds rule}\cite{orszag1971}: after each product , zero out every mode with $|k_x|$ or $|k_y| \ge n / 3$ (the code keeps $3|k| < n$). If the fields only contain $|k| < n/3$ , the product contains $|k| < 2n/3$ , and its aliases land at $|k| > n - 2n/3 = n/3$ , exactly in the part that gets zeroed. So the kept modes are computed exactly. The test \code{inviscid flow conserves energy (dealiased)} checks the payoff: with $\nu = 0$ the exact equation conserves kinetic energy , and the dealiased solver keeps it constant to $10^{-4}$ relative error over a whole time unit.
+\end{mypar}
+
+\subsection{Tests and the Double Shear Layer}
+
+\begin{mypar}
+    The Taylor-Green vortex\cite{taylorgreen1937} $\omega = 2 \sin x \sin y$ is an exact steady solution of the Euler equations (the advection term vanishes identically) , and with viscosity it simply decays as $e^{-2 \nu t}$. The solver reproduces this to $10^{-9}$ on a $32 \times 32$ grid , where a second-order finite-difference code would be limited by its $O(h^2)$ truncation error , many orders of magnitude larger.
+
+    The program \code{./spectral} runs the \textit{double shear layer} of Bell , Colella and Glaz\cite{bell1989}: two thin layers where the velocity jumps from $+1$ to $-1$ , with a tiny sinusoidal kick. The layers are unstable (the \textit{Kelvin-Helmholtz instability}) and roll up into vortices. With $n = 128$ and $\nu = 10^{-4}$ , running to $t = 4$ takes about $7.6$ seconds on 4 threads , and energy drops by only $0.2\%$ , which shows how little numerical dissipation a spectral method adds. The images it writes (\code{spectral\_wNN.ppm}) show the layers starting to roll up.
+\end{mypar}
+
+\subsection{Limitations}
+
+\begin{mypar}
+    \begin{itemize}
+        \item The domain has to be periodic (or , with Chebyshev polynomials instead of Fourier modes , a simple box). Walls and complicated shapes are hard.
+        \item Spectral accuracy needs smooth solutions. A shock or a sharp interface creates Gibbs oscillations , like Lax-Wendroff in Section \ref{sec:advection} , but worse.
+        \item Grid sizes are powers of two in this implementation (libraries like FFTW handle any size).
+    \end{itemize}
+    For turbulence in a periodic box , though , pseudo-spectral methods are the standard: the direct numerical simulations of homogeneous turbulence are done this way.
+\end{mypar}
+
+\begin{gpubox}
+    The FFT is the textbook example of a \textit{global} , \textit{memory-bound} algorithm. Each butterfly level reads and writes the whole array , and the access stride doubles at each level , so the later levels jump all over memory. On a CPU the main concern is the cache: our simple radix-2 code is fine for small grids , but FFTW gets several times more speed from cache-aware ordering , SIMD and larger radices. On a GPU , cuFFT does the same job with shared memory and is extremely fast , and the rest of the pseudo-spectral step (point-wise products , multiplying by $ik$ , dealiasing) is perfectly parallel. That is why pseudo-spectral codes port to GPUs so well. In 3D on many GPUs or many CPU nodes , the transpose between the directions (an all-to-all exchange of the whole grid) becomes the bottleneck , and it is the main thing large spectral codes have to optimize. Note the contrast with Section \ref{sec:poisson}: here the Poisson solve costs nothing , and all the cost has moved into data movement.
+\end{gpubox}

@@ -1,0 +1,112 @@
+\section{The Projection Method on a Staggered Grid}
+\label{sec:projection}
+
+\begin{mypar}
+    We now have all the pieces for a full incompressible Navier-Stokes solver in 2D. This section builds the classical one: Chorin's projection method\cite{chorin1968} on the staggered MAC grid of Harlow and Welch\cite{harlow1965} , following the clear presentation in Griebel et al.\cite{griebel1998}. We test it on the standard benchmark of incompressible CFD , the lid-driven cavity. Code: \code{ProjectionCavity2D} in \code{src/cavity.cpp} , tests: \code{tests/test\_cavity.cpp} , program: \code{apps/cavity.cpp}.
+\end{mypar}
+
+\subsection{The Lid-Driven Cavity}
+
+\begin{mypar}
+    Fluid fills the unit square. Three walls are fixed and the top wall (the lid) slides to the right at speed $U = 1$. All four walls are no-slip: the fluid touching a wall moves with it. The lid drags the top layer of fluid along , which sets up a big clockwise vortex , plus small counter-rotating vortices in the bottom corners. At $Re = U L / \nu = 100$ the flow settles to a steady state.
+
+    This problem is popular because it is simple to set up (a square , no inflow or outflow) and because Ghia , Ghia and Shin\cite{ghia1982} published very accurate values of $u$ along the vertical centreline and $v$ along the horizontal centreline , computed on a $129 \times 129$ grid with multigrid. Every CFD code is expected to reproduce them , and every cavity test in this repository compares against their $Re = 100$ tables (\code{ghia\_re100\_u} and \code{ghia\_re100\_v}).
+\end{mypar}
+
+\subsection{The Idea of Projection}
+
+\begin{mypar}
+    The difficulty in equations \eqref{eq:continuity} and \eqref{eq:momentum} is that there is no equation \textit{for} the pressure; it appears only as whatever enforces $\nabla \cdot \vu = 0$. Projection methods split each time step in two:
+    \begin{enumerate}
+        \item \textbf{Predictor}: ignore the pressure and advance the velocity by advection and diffusion alone ,
+        \[
+            \mathbf{u}^* = \vu^n + \dt \left( -(\vu^n \cdot \nabla) \vu^n + \nu \nabla^2 \vu^n \right)
+        \]
+        The intermediate velocity $\vu^*$ is not divergence-free.
+        \item \textbf{Corrector}: add the pressure gradient back , $\vu^{n+1} = \vu^* - \dt \, \nabla p^{n+1}$ , with $p^{n+1}$ chosen so that $\nabla \cdot \vu^{n+1} = 0$. Taking the divergence of this equation gives a Poisson equation for the pressure:
+        \begin{equation}
+            \nabla^2 p^{n+1} = \frac{1}{\dt} \nabla \cdot \vu^* \label{eq:pressurepoisson}
+        \end{equation}
+    \end{enumerate}
+    Why is it called a projection? The \textit{Helmholtz-Hodge decomposition} says any vector field can be written uniquely as a divergence-free part plus a gradient , $\vu^* = \vu_{\text{div-free}} + \nabla \phi$ (with the right boundary conditions). The corrector step removes the gradient part and keeps the rest , which is an orthogonal projection onto divergence-free fields. The pressure is just the Lagrange multiplier that does it.
+
+    In the code (\code{ProjectionCavity2D::step}) the predictor values are called $F$ and $G$ (the $x$ and $y$ components of $\vu^*$) , following Griebel et al.
+\end{mypar}
+
+\subsection{The Staggered (MAC) Grid}
+
+\begin{mypar}
+    Where should $u$ , $v$ and $p$ live? The obvious choice is to put all three at cell centres (a \textit{collocated} grid). But then the discrete pressure gradient at cell $i$ is $(p_{i+1} - p_{i-1}) / 2h$ , which skips over $p_i$ completely. A checkerboard pressure $p_{i,j} = (-1)^{i+j}$ has zero discrete gradient , so it has no effect on the velocity , and the solver cannot see it or remove it. The pressure develops wild checkerboard oscillations. (Collocated codes fix this with a special interpolation , like Rhie-Chow , but it is a patch.)
+
+    The \textit{marker-and-cell} (MAC) grid of Harlow and Welch avoids the problem by \textit{staggering} the unknowns:
+    \begin{itemize}
+        \item $p_{i,j}$ at the centre of cell $(i, j)$ ,
+        \item $u_{i,j}$ at the middle of the \textit{right face} of cell $(i, j)$ , at $x = i h$ ,
+        \item $v_{i,j}$ at the middle of the \textit{top face} , at $y = j h$.
+    \end{itemize}
+    \begin{center}
+        \begin{tikzpicture}[scale=2.2]
+            \draw[thick] (0,0) rectangle (1,1);
+            \draw[thin, gray] (1,0) rectangle (2,1);
+            \draw[thin, gray] (0,1) rectangle (1,2);
+            \fill (0.5,0.5) circle (1.5pt) node[below right] {$p_{i,j}$};
+            \fill (1.5,0.5) circle (1.5pt) node[below right] {$p_{i+1,j}$};
+            \fill (0.5,1.5) circle (1.5pt) node[below right] {$p_{i,j+1}$};
+            \draw[-{Stealth}, very thick, blue] (0.85,0.5) -- (1.15,0.5);
+            \node[blue, above] at (1,0.55) {$u_{i,j}$};
+            \draw[-{Stealth}, very thick, red] (0.5,0.85) -- (0.5,1.15);
+            \node[red, right] at (0.55,1) {$v_{i,j}$};
+            \draw[-{Stealth}, blue] (-0.15,0.5) -- (0.15,0.5);
+            \node[blue, above] at (0,0.55) {$u_{i-1,j}$};
+            \draw[-{Stealth}, red] (0.5,-0.15) -- (0.5,0.15);
+            \node[red, right] at (0.55,0) {$v_{i,j-1}$};
+        \end{tikzpicture}
+        \captionof{figure}{A MAC cell. Pressure at the centre , each velocity component on the faces it crosses.}
+    \end{center}
+    Now everything falls into place with compact two-point differences:
+    \begin{itemize}
+        \item the divergence of cell $(i, j)$ uses exactly its four faces:
+        \[
+            (\nabla \cdot \vu)_{i,j} = \frac{u_{i,j} - u_{i-1,j}}{h} + \frac{v_{i,j} - v_{i,j-1}}{h}
+        \]
+        which is the net flow out of the cell , i.e. the finite-volume mass balance;
+        \item the pressure gradient on face $u_{i,j}$ uses exactly the two cells it separates: $(p_{i+1,j} - p_{i,j}) / h$.
+    \end{itemize}
+    Composing them gives exactly the 5-point Laplacian on $p$ , so the pressure equation \eqref{eq:pressurepoisson} is the well-behaved Poisson problem from Section \ref{sec:poisson} , and the checkerboard mode has a non-zero gradient and gets removed. After the corrector , the discrete divergence of every cell is zero up to the Poisson solver's tolerance. The test \code{velocity is discretely divergence-free} checks $\max |\nabla_h \cdot \vu| < 10^{-5}$ after 20 steps , and the cavity program reports about $2 \times 10^{-9}$ at $n = 64$.
+\end{mypar}
+
+\subsection{Boundary Conditions}
+
+\begin{mypar}
+    The staggering means each wall has one velocity component sitting right on it and one sitting half a cell away:
+    \begin{itemize}
+        \item On the left and right walls , $u$ is on the wall and is set directly to $0$. The tangential $v$ is half a cell inside , so we use a ghost value outside with $v_{\text{ghost}} = -v_{\text{inside}}$ , which makes the average on the wall zero.
+        \item On the bottom wall , $v = 0$ directly and $u_{\text{ghost}} = -u_{\text{inside}}$.
+        \item On the lid , $v = 0$ directly , and the tangential velocity must average to $U$: $u_{\text{ghost}} = 2U - u_{\text{inside}}$.
+    \end{itemize}
+    For the pressure: on a wall $u^{n+1} = u^* = 0$ , so the corrector gives $\partial p / \partial n = 0$ there. The pressure Poisson equation is a pure Neumann problem , with all the care from Section \ref{sec:poisson} (zero-mean solution , compatible right-hand side).
+\end{mypar}
+
+\subsection{Advection Terms and the Time Step}
+
+\begin{mypar}
+    The advection terms are written in conservation form , $\partial (u^2) / \partial x + \partial (uv) / \partial y$ for the $x$-momentum , and discretized on the staggered grid by averaging neighbouring velocities to the points where they are needed. Griebel et al.\ add a \textit{donor-cell} blend with parameter $\gamma \in [0, 1]$: $\gamma = 0$ is pure central differencing (second order) and $\gamma = 1$ is full upwinding (first order , very diffusive , see Section \ref{sec:advection}). At $Re = 100$ the cell Reynolds number $U h / \nu$ is small enough that central differences are stable , so we use $\gamma = 0$; the option \code{CavityParams::donor\_cell} turns upwinding on for higher Reynolds numbers.
+
+    The time step is explicit and has to satisfy both a diffusion limit (like FTCS for the heat equation) and a CFL limit:
+    \[
+        \dt \le \tau \min \left( \frac{h^2}{4 \nu} , \frac{h}{|u|_{\max}} , \frac{h}{|v|_{\max}} \right)
+    \]
+    with a safety factor $\tau = 0.5$.
+\end{mypar}
+
+\subsection{Results}
+
+\begin{mypar}
+    The simulation runs until the velocity stops changing ($\max |\vu^{n+1} - \vu^n| / \dt < 10^{-4}$). Then we read $u$ along $x = 0.5$ and $v$ along $y = 0.5$ and compare with Ghia's values. The program \code{./cavity n=64} reaches steady state after about $4\,400$ steps ($t \approx 13.6$) in about $4.6$ seconds on 4 threads , with a maximum difference from Ghia of $0.0084$. On $n = 48$ the test sees $0.0081$ , and it checks that $n = 32$ is clearly closer to Ghia than $n = 16$. Part of the remaining difference is not our error at all: Ghia's tables come from a $129 \times 129$ grid and are printed to four or five digits.
+
+    With multigrid , the pressure solve takes one or two V-cycles per step once the flow is nearly steady , because last step's pressure is an excellent starting guess. That warm start is a big part of why iterative solvers win in time-dependent problems.
+\end{mypar}
+
+\begin{gpubox}
+    The predictor and corrector are stencil loops over faces , which map onto GPU threads perfectly , and the same is true on the CPU with an \code{omp parallel for} on the outer loop. The staggered layout costs a little on both: $u$ , $v$ and $p$ have different array sizes ($u$ is $(n+1) \times (n+2)$ , $v$ is $(n+2) \times (n+1)$ , $p$ is $n \times n$) , so the loops have different bounds and the indexing needs care , and on a GPU the slightly different shapes make perfectly aligned , coalesced memory access harder. That is one reason why many GPU codes , including my CUDA one , use a collocated grid and simply live with a less accurate projection. Everything else depends on the Poisson solver. On the CPU multigrid makes the pressure solve cheap , and the time per step is dominated by the predictor. On the GPU the cost of the solver is dominated by synchronization and launch overheads , as discussed in Section \ref{sec:poisson}.
+\end{gpubox}
